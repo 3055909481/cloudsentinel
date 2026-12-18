@@ -182,6 +182,11 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
             task.last_error = ""
             task.consecutive_rate_limits = 0
             result.update(status="no_stock", message=attempt.message or "当前无可用容量")
+            # 手动执行也要在事件日志留痕；自动轮询的无货不刷屏
+            if force:
+                emit("info", f"任务「{task.name}」手动执行：{result['message']}",
+                     provider=task.provider, task_id=task.id,
+                     data={"status": "no_stock", "detail": result["detail"]})
         else:
             task.errors += 1
             task.status = "error"
@@ -322,9 +327,10 @@ def start() -> None:
         check_budget_job, "interval", seconds=config.BUDGET_CHECK_INTERVAL, id=BUDGET_JOB,
         next_run_time=datetime.now(),
     )
+    # 邮箱探测延迟 90 秒再首跑：容器刚启动就登录最容易撞上 163 的限流窗口
     _scheduler.add_job(
         check_mail_job, "interval", seconds=config.MAIL_CHECK_INTERVAL, id=MAIL_JOB,
-        next_run_time=datetime.now(),
+        next_run_time=datetime.now() + timedelta(seconds=90),
     )
     sync_jobs()
     _scheduler.start()

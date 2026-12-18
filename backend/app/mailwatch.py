@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import imaplib
 import email
+import random
+import threading
+import time
 from datetime import datetime, timedelta
 from email.header import decode_header
 
@@ -14,6 +17,57 @@ from . import config, breaker
 from .database import SessionLocal
 from .events import emit
 from .models import Setting
+
+# 163/QQ 对同一账号短时间重复登录会临时限流（表现为 LOGIN error or password error）。
+# 三层防护：并发锁（避免重叠扫描）+ 登录重试（瞬时抖动）+ 连续失败退避（让服务端冷却）。
+_mail_lock = threading.Lock()
+_consecutive_login_failures = 0
+_skip_until = 0.0  # 退避截止的 monotonic 时间戳
+MAX_LOGIN_RETRIES = 3
+
+
+def _login_with_retry(conn_factory, user: str, password: str) -> None:
+    """带重试的 IMAP 登录，应对服务端瞬时限流。
+
+    仅在「疑似限流」的错误上重试（LOGIN error / try again / too many / busy）；
+    明确的认证错误（授权码错）不重试，避免无谓等待。
+    """
+    global _consecutive_login_failures
+    last_exc = None
+    for attempt in range(MAX_LOGIN_RETRIES):
+        conn = None
+        try:
+            conn = conn_factory()
+            # 163/126/yeah.net 要求先发 IMAP ID 自报家门
+            host = getattr(conn, "host", "") or ""
+            if any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com")):
+                try:
+                    imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
+                    conn._simple_command(
+                        "ID",
+                        '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
+                        f'"support-email" "{user}")',
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            conn.login(user, password)
+            _consecutive_login_failures = 0  # 成功即清零
+            return conn
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:  # noqa: BLE001
+                    pass
+            msg = str(exc).lower()
+            # 明确的密码/授权码错误：不重试，直接抛
+            if "authentication failed" in msg or "invalid credentials" in msg:
+                raise
+            if attempt < MAX_LOGIN_RETRIES - 1:
+                # 抖动退避：1.5s / 3s，打散多个实例的登录节奏
+                time.sleep(min(1.5 * (2 ** attempt) + random.uniform(0, 0.8), 4.0))
+    raise last_exc
 
 
 def _get_setting_raw(key: str):
@@ -90,6 +144,21 @@ def _body_of(msg) -> str:
 
 
 def check_mail() -> dict:
+    """带并发锁与失败退避的邮箱扫描入口。"""
+    global _skip_until
+    now = time.monotonic()
+    if now < _skip_until:
+        remain = int(_skip_until - now)
+        return {"status": "skipped", "reason": "backoff", "remain_sec": remain}
+    if not _mail_lock.acquire(blocking=False):
+        return {"status": "skipped", "reason": "busy"}
+    try:
+        return _check_mail_unlocked()
+    finally:
+        _mail_lock.release()
+
+
+def _check_mail_unlocked() -> dict:
     """执行一次邮箱扫描。命中超支邮件则调用 breaker.trip()。
 
     防误触发三重校验（参考 oracle-watch 实战设计）：
@@ -120,24 +189,13 @@ def check_mail() -> dict:
         emit("warning", "熔断关键词为空，邮箱监控不会触发；请在「设置」页配置关键词", provider="mailwatch")
     conn = None
     try:
-        if use_ssl:
-            conn = imaplib.IMAP4_SSL(host, port, timeout=30)
-        else:
-            conn = imaplib.IMAP4(host, port, timeout=30)
+        def _factory():
+            if use_ssl:
+                return imaplib.IMAP4_SSL(host, port, timeout=30)
+            return imaplib.IMAP4(host, port, timeout=30)
 
-        # 163 / 126 / yeah.net 要求客户端先发 IMAP ID 自报家门，否则报 Unsafe Login
-        if any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com")):
-            try:
-                imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
-                conn._simple_command(
-                    "ID",
-                    '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
-                    f'"support-email" "{user}")',
-                )
-            except Exception:  # noqa: BLE001 自报失败不阻断登录
-                pass
-
-        conn.login(user, password)
+        # 登录含重试 + IMAP ID 自报家门（163/126/yeah.net 必需）
+        conn = _login_with_retry(_factory, user, password)
         conn.select("INBOX")
         since = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
         typ, data = conn.search(None, f'(SINCE {since})')
@@ -186,8 +244,15 @@ def check_mail() -> dict:
         emit("info", f"邮箱扫描完成：{scanned} 封，无超支告警", provider="mailwatch")
         return {"status": "ok", "scanned": scanned, "matched": []}
     except Exception as exc:  # noqa: BLE001
-        emit("danger", f"邮箱监控失败：{str(exc)[:200]}", provider="mailwatch")
-        return {"status": "error", "error": str(exc)[:200]}
+        global _consecutive_login_failures, _skip_until
+        _consecutive_login_failures += 1
+        # 连续失败时指数退避，避免高频重试进一步激怒 163 限流：
+        # 1次→跳过 1 轮，2次→2 轮…封顶 8 轮（8×180s=24 分钟）
+        skip_rounds = min(2 ** (_consecutive_login_failures - 1), 8)
+        _skip_until = time.monotonic() + skip_rounds * max(60, config.MAIL_CHECK_INTERVAL)
+        emit("danger", f"邮箱监控失败（第 {_consecutive_login_failures} 次，退避 {skip_rounds} 轮）：{str(exc)[:160]}",
+             provider="mailwatch")
+        return {"status": "error", "error": str(exc)[:200], "backoff_rounds": skip_rounds}
     finally:
         # 关键：无论成功或异常都必须关闭连接。
         # 163/QQ 对同一账号的并发 IMAP 连接数有限制，异常路径不 logout
