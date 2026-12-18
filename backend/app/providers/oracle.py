@@ -683,6 +683,9 @@ class OracleProvider(BaseProvider):
             # 关键：Usage 查询失败（尤其 404 NotAuthorizedOrNotFound，多为 home region
             # 未配置）不能中断整个核对，否则 Budget 兜底完全不执行，只会打印
             # "预算核对失败：{...404...}" 而拿不到任何费用数据。
+            # 另外：Usage 失败先记下原因不立即 emit，等 Budget 兜底结果出来后合并成
+            # 一条提示，避免每轮核对刷两条 warning（404 + 兜底成功）。
+            usage_error = ""
             if usage is not None:
                 try:
                     by_currency = self._usage_cost_by_currency(usage, compartment)
@@ -695,12 +698,9 @@ class OracleProvider(BaseProvider):
                 except Exception as ue:  # noqa: BLE001
                     msg = str(ue)
                     if "404" in msg or "NotAuthorizedOrNotFound" in msg:
-                        emit("warning",
-                             "Usage API 404：费用数据只在租户 Home Region 提供，"
-                             "请在该账号凭证填写 home_region（如 us-ashburn-1）。将尝试 Budgets 兜底。",
-                             provider=self.type)
+                        usage_error = "Usage API 404（费用数据只在 Home Region，需填 home_region 或开通 Usage 权限）"
                     else:
-                        emit("warning", f"Usage API 查询失败：{msg[:160]}，将尝试 Budgets 兜底。", provider=self.type)
+                        usage_error = f"Usage API 查询失败：{msg[:120]}"
             # Budgets API 仅在没有 Usage 数据时兜底（此时无法获知币种，只能原样用）
             if amount <= 0 and budget_client is not None:
                 try:
@@ -709,10 +709,20 @@ class OracleProvider(BaseProvider):
                         if b.actual_spend is not None:
                             amount = max(amount, float(b.actual_spend))
                     if amount > 0:
-                        emit("warning", f"Usage 无数据，用 Budget.actual_spend ${amount:.4f} 兜底（该值币种未知，若为 SGD 等非美元会偏高）",
-                             provider=self.type)
+                        # 兜底成功 → 熔断功能正常，合并成一条 info（不再是两条 warning）
+                        if usage_error:
+                            emit("info",
+                                 f"{usage_error}；已用 Budget.actual_spend ${amount:.4f} 兜底，熔断正常。"
+                                 "（币种未知，若为 SGD 等非美元会偏高；可在账号页「诊断费用」定位或用面板填 home_region）",
+                                 provider=self.type)
+                        else:
+                            emit("info", f"Usage 无数据，用 Budget.actual_spend ${amount:.4f} 兜底（币种未知，若为 SGD 等非美元会偏高）",
+                                 provider=self.type)
                 except Exception as be:  # noqa: BLE001
-                    emit("warning", f"Budgets API 兜底也失败：{str(be)[:160]}。请检查 home_region 与账单权限。", provider=self.type)
+                    # 兜底也失败才升级为 warning——此时才真正影响准确性
+                    prefix = f"{usage_error}；" if usage_error else ""
+                    emit("warning", f"{prefix}Budgets 兜底也失败：{str(be)[:160]}。请用「诊断费用」检查 home_region 与账单权限。",
+                         provider=self.type)
         except Exception as exc:  # noqa: BLE001
             emit("warning", f"预算核对失败：{str(exc)[:200]}", provider=self.type)
             return 0.0, False
