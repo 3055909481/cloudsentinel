@@ -3,7 +3,7 @@
     <div class="row between" style="margin-bottom: 20px">
       <div>
         <h1 class="page-title">预算与熔断</h1>
-        <p class="page-desc">预算 API + 邮箱双触发 · 超支立即停止所有机器</p>
+        <p class="page-desc">预算 API 区分停机（付费机/免费 ARM） + 邮箱全局熔断 · 双通道防超支</p>
       </div>
       <span class="badge" :class="b.tripped ? 'danger' : 'success'" style="font-size: 13px; padding: 6px 14px">
         <span class="dot" :class="b.tripped ? 'danger' : 'success'"></span>
@@ -47,14 +47,20 @@
         <span class="detail-k">上次尝试</span><span class="detail-v">{{ fmtFull(mail.last_check) }}</span>
         <span class="detail-k">上次结果</span><span class="detail-v">{{ mail.last_message || '—' }}</span>
         <span class="detail-k">连续失败</span><span class="detail-v">{{ mail.consecutive_failures || 0 }} 次</span>
-        <span class="detail-k">检查间隔</span><span class="detail-v">{{ mail.check_interval || 180 }} 秒</span>
+        <span class="detail-k">检查间隔</span><span class="detail-v">{{ mail.check_interval || 300 }} 秒</span>
         <span class="detail-k">退避至</span><span class="detail-v">{{ fmtFull(mail.backoff_until) }}</span>
       </div>
       <div v-if="!mailHealthy && mail.reason" class="hint" style="margin-top: 10px; color: var(--warning)">
         {{ mail.reason }}
       </div>
+      <div class="field row-inline" style="margin-top: 12px; align-items: center">
+        <label style="margin:0; white-space:nowrap">检查周期（秒）</label>
+        <input type="number" min="60" max="86400" step="60" v-model.number="mailInterval"
+               style="width: 110px" :disabled="savingInterval" />
+        <button @click="saveMailInterval" :disabled="savingInterval">{{ savingInterval ? '保存中…' : '应用周期' }}</button>
+      </div>
       <div class="hint" style="margin-top: 8px">
-        正常运行时每 {{ mail.check_interval || 180 }} 秒自动扫描一次超支邮件；「立即检查」可跳过退避手动验证一次。
+        163 / QQ 对登录频率敏感，周期建议 ≥ 300 秒；失败会指数退避，成功后自动清零。「立即检查」可跳过退避手动验证一次。
       </div>
     </div>
 
@@ -84,6 +90,13 @@
             <span>DRY_RUN 演练模式（只发通知，不真实停机）</span>
           </label>
         </div>
+        <div class="field row-inline">
+          <label class="switch" style="margin: 0">
+            <input type="checkbox" v-model="cfg.stop_paid" />
+            <span>超支时停机付费机器（关闭则只告警不停付费机）</span>
+          </label>
+          <div class="hint">预算超支按来源区分处理：付费机停对应实例；免费机超额则停最新的 ARM（保留 AMD 与旧机）。</div>
+        </div>
         <div class="field">
           <label>预算阈值（USD，建议 0.01~0.70）</label>
           <input type="number" step="0.01" v-model.number="cfg.budget_limit" />
@@ -107,9 +120,9 @@
 
       <div class="card">
         <h3 class="section-title">熔断机制</h3>
-        <div class="timeline-item"><span class="badge info" style="padding:0 6px">A</span><span><b>预算 API</b><br><span class="muted">每 10 分钟查询 OCI 本月费用，超阈值即触发</span></span></div>
-        <div class="timeline-item"><span class="badge info" style="padding:0 6px">B</span><span><b>邮箱 IMAP</b><br><span class="muted">每 60 秒扫描超支关键词邮件，命中即触发</span></span></div>
-        <div class="timeline-item"><span class="badge warning" style="padding:0 6px">1</span><span><b>停止所有实例</b><br><span class="muted">只停不删，保留数据；保护名单除外</span></span></div>
+        <div class="timeline-item"><span class="badge info" style="padding:0 6px">A</span><span><b>预算 API · 区分处理</b><br><span class="muted">每 10 分钟查本月费用；付费机停对应实例，免费 ARM 超额停最新，AMD 保留（60 分钟冷却）</span></span></div>
+        <div class="timeline-item"><span class="badge info" style="padding:0 6px">B</span><span><b>邮箱 IMAP · 全局熔断</b><br><span class="muted">按可配周期扫描超支关键词邮件，命中即停所有实例并锁死</span></span></div>
+        <div class="timeline-item"><span class="badge warning" style="padding:0 6px">1</span><span><b>只停不删</b><br><span class="muted">保留数据与引导卷；保护名单除外</span></span></div>
         <div class="timeline-item"><span class="badge warning" style="padding:0 6px">2</span><span><b>暂停全部任务</b><br><span class="muted">含 DMIT / WAP 补货监控</span></span></div>
         <div class="timeline-item"><span class="badge warning" style="padding:0 6px">3</span><span><b>邮件告警</b><br><span class="muted">推送熔断详情到配置邮箱</span></span></div>
         <div class="hint" style="margin-top: 12px">熔断后需人工解除，且任务保持暂停状态，需逐个确认后重新启用，防止邮件延迟误恢复。</div>
@@ -124,14 +137,34 @@ import { api } from '../api'
 
 const emit = defineEmits(['toast'])
 const b = ref({})
-const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7, keywords: '' })
+const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7, keywords: '', stop_paid: true })
 const mail = ref({})
 const mailHealthy = ref(false)
 const checking = ref(false)
+const mailInterval = ref(300)
+const savingInterval = ref(false)
 function fmt(ts) { return ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '从未' }
 function fmtFull(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—' }
 function loadMailStatus() {
-  api.mailStatus().then(r => { mail.value = r; mailHealthy.value = !!r.healthy }).catch(() => {})
+  api.mailStatus().then(r => {
+    mail.value = r
+    mailHealthy.value = !!r.healthy
+    if (r.check_interval) mailInterval.value = r.check_interval
+  }).catch(() => {})
+}
+async function saveMailInterval() {
+  const v = Number(mailInterval.value)
+  if (!Number.isFinite(v) || v < 60 || v > 86400) {
+    emit('toast', '周期需在 60 ~ 86400 秒之间')
+    return
+  }
+  savingInterval.value = true
+  try {
+    await api.setSetting('mail_check_interval', { value: v })
+    emit('toast', `邮箱检查周期已设为 ${v} 秒`)
+    loadMailStatus()
+  } catch (e) { emit('toast', e.message) }
+  finally { savingInterval.value = false }
 }
 async function doCheckMail() {
   if (checking.value) return
@@ -147,13 +180,19 @@ async function doCheckMail() {
 function load() {
   api.breaker().then(async r => {
     b.value = r
-    cfg.value = { armed: r.armed, dry_run: r.dry_run, budget_limit: r.budget_limit, keywords: '' }
-    // 关键词存在设置项里，与「设置」页共用 breaker_keywords
+    cfg.value = { armed: r.armed, dry_run: r.dry_run, budget_limit: r.budget_limit, keywords: '', stop_paid: true }
+    // 关键词与付费停机开关存在设置项里
     try {
       const kw = await api.getSetting('breaker_keywords')
       const val = kw?.value ?? kw
       cfg.value.keywords = Array.isArray(val) ? val.join(', ') : (typeof val === 'string' ? val : '')
     } catch (e) { /* 关键词读取失败不阻断页面 */ }
+    try {
+      const sp = await api.getSetting('stop_paid_on_budget')
+      let v = sp?.value ?? sp
+      if (v && typeof v === 'object') v = v.value
+      cfg.value.stop_paid = v === undefined ? true : !!v
+    } catch (e) { /* 开关读取失败用默认开启 */ }
   }).catch(e => emit('toast', e.message))
   loadMailStatus()
 }
@@ -162,6 +201,7 @@ async function saveConfig() {
     await api.updateBreaker(cfg.value)
     const list = (cfg.value.keywords || '').split(',').map(x => x.trim()).filter(Boolean)
     await api.setSetting('breaker_keywords', { value: list })
+    await api.setSetting('stop_paid_on_budget', { value: !!cfg.value.stop_paid })
     emit('toast', '参数已保存'); load()
   } catch (e) { emit('toast', e.message) }
 }

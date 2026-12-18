@@ -380,8 +380,9 @@ class OracleProvider(BaseProvider):
                 mem_used += float(getattr(sc, "memory_in_gbs", 0) or 0)
             target_ocpu = float(chosen.get("ocpu") or 0)
             target_mem = float(chosen.get("mem") or 0)
-            # 高规格档按 4/24 判断，普通档按 2/12
-            limit_ocpu, limit_mem = (4, 24) if target_ocpu > 2 else (2, 12)
+            # PAYG 免费额度统一按 4 OCPU / 24GB（3000 CPU 小时 + 18000 GB 小时）
+            # 所有 A1 实例共享这一个池，不再区分普通档 2/12。
+            limit_ocpu, limit_mem = 4, 24
             if ocpu_used + target_ocpu > limit_ocpu or mem_used + target_mem > limit_mem:
                 try:
                     emit(
@@ -707,3 +708,86 @@ class OracleProvider(BaseProvider):
             except Exception as exc:  # noqa: BLE001
                 emit("danger", f"停机失败 {inst.id}：{str(exc)[:200]}", provider=self.type)
         return stopped
+
+    def selective_stop_for_budget(self, credentials: dict[str, Any], stop_paid: bool) -> dict:
+        """预算超支的选择性停机（方案 B），返回处理摘要。
+
+        规则（按用户确认的额度模型）：
+          - 付费规格实例（非 E2.1.Micro / 非 A1.Flex）→ 产生费用即停对应实例，
+            受 stop_paid 开关控制（关闭则只告警不停）。
+          - 免费 ARM（A1.Flex）→ 所有 A1 共享 4 OCPU / 24GB 池；超额计费时，
+            按创建时间倒序停最新的 ARM，直到回到额度内。保留先抢到的旧机。
+          - 免费 AMD（E2.1.Micro）→ 单独算、不占 ARM 池，始终保留不动。
+        只停不删，跳过保护名单；DRY_RUN 由调用方统一处理。
+        """
+        from oci.core.models import InstanceActionDetails
+
+        compute, _, _, _ = self._clients(credentials)
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        protected = set()
+        for raw in [credentials.get("protected_instance_ids", "")]:
+            if isinstance(raw, str):
+                protected |= {x.strip() for x in raw.split(",") if x.strip()}
+
+        instances = [
+            i for i in compute.list_instances(compartment_id=compartment).data
+            if getattr(i, "lifecycle_state", "") == "RUNNING" and i.id not in protected
+        ]
+
+        def shape_of(i):
+            return getattr(i, "shape", "") or ""
+
+        def arm_usage(insts):
+            ocpu = mem = 0.0
+            for i in insts:
+                sc = getattr(i, "shape_config", None)
+                ocpu += float(getattr(sc, "ocpus", 0) or 0)
+                mem += float(getattr(sc, "memory_in_gbs", 0) or 0)
+            return ocpu, mem
+
+        def do_stop(i, bucket):
+            try:
+                compute.instance_action(
+                    instance_id=i.id,
+                    instance_action_details=InstanceActionDetails(action="STOP", type="instance"),
+                )
+                bucket.append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
+                emit("warning", f"预算区分停机：{getattr(i, 'display_name', i.id)} ({i.shape})", provider=self.type)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                emit("danger", f"停机失败 {i.id}：{str(exc)[:200]}", provider=self.type)
+                return False
+
+        result: dict = {
+            "paid_stopped": [], "paid_kept": [], "arm_stopped": [],
+            "amd_kept": 0, "arm_ocpu": 0.0, "arm_mem": 0.0, "stop_paid": stop_paid,
+        }
+
+        # 1) 付费规格：存在即计费，停对应实例（开关控制）
+        paid = [i for i in instances if shape_of(i) not in ("VM.Standard.E2.1.Micro", "VM.Standard.A1.Flex")]
+        for i in paid:
+            if stop_paid:
+                do_stop(i, result["paid_stopped"])
+            else:
+                result["paid_kept"].append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
+
+        # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到 4/24 为止
+        arms = [i for i in instances if shape_of(i) == "VM.Standard.A1.Flex"]
+        ocpu, mem = arm_usage(arms)
+        result["arm_ocpu"], result["arm_mem"] = round(ocpu, 2), round(mem, 2)
+        if ocpu > 4 or mem > 24:
+            arms_sorted = sorted(arms, key=lambda x: (getattr(x, "time_created", None) or datetime.min.replace(tzinfo=timezone.utc)), reverse=True)
+            for i in arms_sorted:
+                if ocpu <= 4 and mem <= 24:
+                    break
+                sc = getattr(i, "shape_config", None)
+                i_ocpu = float(getattr(sc, "ocpus", 0) or 0)
+                i_mem = float(getattr(sc, "memory_in_gbs", 0) or 0)
+                if do_stop(i, result["arm_stopped"]):
+                    ocpu -= i_ocpu
+                    mem -= i_mem
+            result["arm_ocpu"], result["arm_mem"] = round(max(0, ocpu), 2), round(max(0, mem), 2)
+
+        # 3) AMD 免费：保留不动
+        result["amd_kept"] = sum(1 for i in instances if shape_of(i) == "VM.Standard.E2.1.Micro")
+        return result

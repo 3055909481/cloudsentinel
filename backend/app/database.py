@@ -82,6 +82,10 @@ def _seed_defaults() -> None:
             "smtp_config": {},
             "arm_allow_high_spec": False,
             "dry_run": False,
+            # 邮箱检查周期（秒），面板可配。163/QQ 对登录频率敏感，默认 300 秒。
+            "mail_check_interval": 300,
+            # 预算告警区分处理：付费机器产生费用时是否自动停机（方案 B 开关）
+            "stop_paid_on_budget": True,
         }
         for key, val in defaults.items():
             if db.query(Setting).filter(Setting.key == key).first() is None:

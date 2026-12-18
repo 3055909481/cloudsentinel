@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import imaplib
 import email
-import random
 import threading
 import time
 from datetime import datetime, timedelta
@@ -48,6 +47,11 @@ def _status_emit(status: str, message: str) -> None:
         _last_emitted_status = status
 
 
+def get_mail_interval() -> int:
+    """公开：当前邮箱检查周期（秒），供调度器使用。"""
+    return _get_mail_interval()
+
+
 def get_status() -> dict:
     """返回健康状态供面板展示；含下次检查估算与是否健康。"""
     st = dict(_status)
@@ -55,13 +59,14 @@ def get_status() -> dict:
         v = st.get(key)
         st[key] = v.isoformat() if isinstance(v, datetime) else None
     st["consecutive_failures"] = _consecutive_login_failures
+    interval = _get_mail_interval()
     # 健康判定：上次成功存在，且距今不超过 3 个检查周期（至少 10 分钟）
     healthy = False
     reason = ""
     if st["last_success"]:
         last = _status["last_success"]
         age = (datetime.now() - last).total_seconds()
-        threshold = max(3 * max(60, config.MAIL_CHECK_INTERVAL), 600)
+        threshold = max(3 * interval, 600)
         if age <= threshold:
             healthy = True
         else:
@@ -73,52 +78,54 @@ def get_status() -> dict:
         reason = f"连续失败 {_consecutive_login_failures} 次" + (f"；{reason}" if reason else "")
     st["healthy"] = healthy
     st["reason"] = "" if healthy else reason
-    st["check_interval"] = config.MAIL_CHECK_INTERVAL
+    st["check_interval"] = interval
     return st
 
 
-def _login_with_retry(conn_factory, user: str, password: str) -> None:
-    """带重试的 IMAP 登录，应对服务端瞬时限流。
+def _get_mail_interval() -> int:
+    """读取面板可配的邮箱检查周期（秒）；未配置回退到环境变量默认值。"""
+    raw = _get_setting_raw("mail_check_interval")
+    if isinstance(raw, dict):
+        raw = raw.get("value")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 0
+    # 下限 60 秒（更快容易触发 163 限流），上限 24 小时
+    if val < 60 or val > 86400:
+        val = max(60, config.MAIL_CHECK_INTERVAL)
+    return val
 
-    仅在「疑似限流」的错误上重试（LOGIN error / try again / too many / busy）；
-    明确的认证错误（授权码错）不重试，避免无谓等待。
+
+def _login(conn_factory, user: str, password: str):
+    """IMAP 登录一次，绝不重试。
+
+    参考 oracle-watch v6.13 的实战做法：163/QQ 把「同一 IP 短时间重复 LOGIN」
+    视为暴力尝试并临时拒绝（表现为 LOGIN error or password error）。之前的
+    _login_with_retry 失败后在 1.5s/3s 内连登 3 次，恰恰加重了限流。
+    现在失败即抛出，交给上层退避 + 下一轮，用时间换稳定。
     """
-    global _consecutive_login_failures
-    last_exc = None
-    for attempt in range(MAX_LOGIN_RETRIES):
-        conn = None
+    conn = conn_factory()
+    try:
+        host = getattr(conn, "host", "") or ""
+        if any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com")):
+            try:
+                imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
+                conn._simple_command(
+                    "ID",
+                    '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
+                    f'"support-email" "{user}")',
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        conn.login(user, password)
+        return conn
+    except Exception:
         try:
-            conn = conn_factory()
-            # 163/126/yeah.net 要求先发 IMAP ID 自报家门
-            host = getattr(conn, "host", "") or ""
-            if any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com")):
-                try:
-                    imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
-                    conn._simple_command(
-                        "ID",
-                        '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
-                        f'"support-email" "{user}")',
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            conn.login(user, password)
-            _consecutive_login_failures = 0  # 成功即清零
-            return conn
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            if conn is not None:
-                try:
-                    conn.logout()
-                except Exception:  # noqa: BLE001
-                    pass
-            msg = str(exc).lower()
-            # 明确的密码/授权码错误：不重试，直接抛
-            if "authentication failed" in msg or "invalid credentials" in msg:
-                raise
-            if attempt < MAX_LOGIN_RETRIES - 1:
-                # 抖动退避：1.5s / 3s，打散多个实例的登录节奏
-                time.sleep(min(1.5 * (2 ** attempt) + random.uniform(0, 0.8), 4.0))
-    raise last_exc
+            conn.logout()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
 
 
 def _get_setting_raw(key: str):
@@ -223,6 +230,7 @@ def _check_mail_unlocked() -> dict:
       2. 关键词命中（主题或正文）
       3. 可选暗号 TRIGGER_TOKEN（配了则必须命中，防止伪造邮件）
     """
+    global _consecutive_login_failures, _skip_until
     cfg = _get_setting_raw("imap_config") or {}
     if isinstance(cfg, dict) and "value" in cfg:  # 兼容页面保存格式
         cfg = cfg.get("value") or {}
@@ -252,9 +260,10 @@ def _check_mail_unlocked() -> dict:
                 return imaplib.IMAP4_SSL(host, port, timeout=30)
             return imaplib.IMAP4(host, port, timeout=30)
 
-        # 登录含重试 + IMAP ID 自报家门（163/126/yeah.net 必需）
-        conn = _login_with_retry(_factory, user, password)
-        conn.select("INBOX")
+        # 单次登录（不重试）+ IMAP ID 自报家门（163/126/yeah.net 必需）
+        conn = _login(_factory, user, password)
+        _consecutive_login_failures = 0  # 登录成功即清零
+        conn.select("INBOX", readonly=True)  # 只读，避免意外改写邮箱状态
         since = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
         typ, data = conn.search(None, f'(SINCE {since})')
         ids = data[0].split() if data and data[0] else []
@@ -309,16 +318,19 @@ def _check_mail_unlocked() -> dict:
         emit("info", msg_ok, provider="mailwatch")
         return {"status": "ok", "scanned": scanned, "matched": []}
     except Exception as exc:  # noqa: BLE001
-        global _consecutive_login_failures, _skip_until
         _consecutive_login_failures += 1
         # 连续失败时指数退避，避免高频重试进一步激怒 163 限流：
-        # 1次→跳过 1 轮，2次→2 轮…封顶 8 轮（8×180s=24 分钟）
+        # 1次→跳过 1 轮，2次→2 轮…封顶 8 轮。
+        # 用面板可配周期计算，周期拉长后退避时长同步拉长。
+        interval = _get_mail_interval()
         skip_rounds = min(2 ** (_consecutive_login_failures - 1), 8)
-        _skip_until = time.monotonic() + skip_rounds * max(60, config.MAIL_CHECK_INTERVAL)
-        fail_msg = f"邮箱监控失败（第 {_consecutive_login_failures} 次，退避 {skip_rounds} 轮）：{str(exc)[:160]}"
-        _status.update(last_status="error", last_message=fail_msg, backoff_until=datetime.now() + timedelta(seconds=skip_rounds * max(60, config.MAIL_CHECK_INTERVAL)))
+        backoff_sec = skip_rounds * interval
+        _skip_until = time.monotonic() + backoff_sec
+        fail_msg = f"邮箱监控失败（第 {_consecutive_login_failures} 次，退避 {skip_rounds} 轮/{backoff_sec // 60} 分钟）：{str(exc)[:160]}"
+        _status.update(last_status="error", last_message=fail_msg,
+                       backoff_until=datetime.now() + timedelta(seconds=backoff_sec))
+        # 只发一条：状态变化事件已含失败详情，不再重复 emit danger
         _status_emit("error", fail_msg)
-        emit("danger", fail_msg, provider="mailwatch")
         return {"status": "error", "error": str(exc)[:200], "backoff_rounds": skip_rounds}
     finally:
         # 关键：无论成功或异常都必须关闭连接。

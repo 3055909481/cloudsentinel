@@ -277,19 +277,25 @@ def check_budget_job() -> None:
 
         op = OracleProvider()
         max_cost = 0.0
+        over_accounts = []
+        creds_map: dict[int, dict] = {}
         for acc in accounts:
             creds = decrypt_json(acc.credentials)
+            creds_map[acc.id] = creds
             try:
                 compartment = creds.get("compartment_ocid") or creds.get("tenancy_ocid")
                 cost, over = op.check_budget(creds, compartment, limit)
                 max_cost = max(max_cost, cost)
                 if over:
-                    reason = f"账号 {acc.name} 本月费用 ${cost:.2f} 超过预算 ${limit:.2f}"
-                    emit("danger", reason, provider="oracle")
-                    breaker.trip(reason, source="budget")
-                    break
+                    over_accounts.append((acc, f"账号 {acc.name} 本月费用 ${cost:.2f} 超过预算 ${limit:.2f}"))
             except Exception as exc:  # noqa: BLE001
                 emit("warning", f"预算核对异常 {acc.name}：{str(exc)[:150]}", provider="oracle")
+
+        if over_accounts:
+            reason = "；".join(r for _, r in over_accounts)
+            emit("danger", f"预算超支：{reason}", provider="oracle")
+            # 方案 B：区分处理（付费机按开关停、ARM 停最新、AMD 保留），不锁死全局熔断
+            breaker.trip_budget(reason, [acc for acc, _ in over_accounts], creds_map)
         if state:
             state.monthly_cost = max_cost
             state.last_budget_check = datetime.now()
@@ -298,7 +304,33 @@ def check_budget_job() -> None:
         db.close()
 
 
+def reschedule_mail_job() -> None:
+    """按面板当前配置重排邮箱检查周期（保存设置时调用，改动立即生效）。"""
+    if _scheduler is None:
+        return
+    interval = mailwatch.get_mail_interval()
+    try:
+        _scheduler.reschedule_job(
+            MAIL_JOB, "interval", seconds=interval,
+            next_run_time=datetime.now() + timedelta(seconds=interval),
+        )
+        emit("info", f"邮箱检查周期已更新为 {interval} 秒", provider="mailwatch")
+    except Exception as exc:  # noqa: BLE001
+        emit("warning", f"邮箱周期更新失败：{str(exc)[:120]}", provider="mailwatch")
+
+
 def check_mail_job() -> None:
+    # 自检：面板改了周期但 reschedule 未触发时，这里兜底对齐
+    if _scheduler is not None:
+        job = _scheduler.get_job(MAIL_JOB)
+        want = mailwatch.get_mail_interval()
+        if job is not None:
+            try:
+                cur = int(job.trigger.interval.total_seconds())
+            except Exception:  # noqa: BLE001
+                cur = -1
+            if cur != want:
+                reschedule_mail_job()
     db = SessionLocal()
     try:
         if _is_tripped(db):
@@ -357,7 +389,7 @@ def start() -> None:
     )
     # 邮箱探测延迟 90 秒再首跑：容器刚启动就登录最容易撞上 163 的限流窗口
     _scheduler.add_job(
-        check_mail_job, "interval", seconds=config.MAIL_CHECK_INTERVAL, id=MAIL_JOB,
+        check_mail_job, "interval", seconds=mailwatch.get_mail_interval(), id=MAIL_JOB,
         next_run_time=datetime.now() + timedelta(seconds=90),
     )
     sync_jobs()

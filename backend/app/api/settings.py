@@ -41,6 +41,13 @@ def set_setting(key: str, payload: SettingIn, db: Session = Depends(get_db)):
     else:
         row.value = payload.value
     db.commit()
+    # 邮箱检查周期改动后立即重排调度，无需重启容器
+    if key == "mail_check_interval":
+        try:
+            from ..engine import reschedule_mail_job
+            reschedule_mail_job()
+        except Exception:  # noqa: BLE001 调度器未启动时忽略
+            pass
     return {"ok": True, "key": key, "value": payload.value}
 
 
