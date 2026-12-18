@@ -175,8 +175,19 @@ class OracleProvider(BaseProvider):
         retry = self._retry_strategy(oci)
         compute = oci.core.ComputeClient(cfg, signer=signer, retry_strategy=retry)
         identity = oci.identity.IdentityClient(cfg, signer=signer)
+
+        # 关键：Usage / Budget 账单类 API 的数据只在租户 home region 提供。
+        # 用抢机区域（如 ap-seoul-1）建 client 会返回
+        # 404 NotAuthorizedOrNotFound / target_service=usageapi。
+        # 优先用凭证显式配置的 home_region，否则从 identity 查询并缓存；
+        # 两者都拿不到时回退到凭证 region（此时可能 404，由调用方提示用户补配）。
+        home = credentials.get("home_region") or self._home_region(identity, credentials)
+        billing_cfg = dict(cfg)
+        if home:
+            billing_cfg["region"] = home
+
         try:
-            budget = oci.budget.BudgetClient(cfg, signer=signer)
+            budget = oci.budget.BudgetClient(billing_cfg, signer=signer)
         except Exception:  # noqa: BLE001 老版本 SDK 可能无 budget 模块
             budget = None
         try:
@@ -184,15 +195,7 @@ class OracleProvider(BaseProvider):
             usage_cls = getattr(oci.usage_api, "UsageapiClient", None) or getattr(
                 oci.usage_api, "UsageApiClient", None
             )
-            # 关键：Usage/Cost API 数据只在租户 home region 提供。
-            # 用抢机区域（如 ap-seoul-1）建 Usage client 会返回
-            # 404 NotAuthorizedOrNotFound / target_service=usageapi。
-            # 优先用凭证显式配置的 home_region，否则从 identity 查询并缓存。
-            usage_cfg = dict(cfg)
-            home = credentials.get("home_region") or self._home_region(identity, credentials)
-            if home:
-                usage_cfg["region"] = home
-            usage = usage_cls(usage_cfg, signer=signer) if usage_cls else None
+            usage = usage_cls(billing_cfg, signer=signer) if usage_cls else None
         except Exception:  # noqa: BLE001
             usage = None
         return compute, identity, budget, usage
@@ -200,17 +203,31 @@ class OracleProvider(BaseProvider):
     _home_region_cache: dict[str, str] = {}
 
     def _home_region(self, identity, credentials: dict[str, Any]) -> str:
-        """查询租户 home region（进程内缓存），Usage API 必须用该区域。"""
+        """查询租户 home region（进程内缓存），Usage/Budget API 必须用该区域。"""
         tenancy = credentials["tenancy_ocid"]
         if tenancy in self._home_region_cache:
             return self._home_region_cache[tenancy]
         try:
             subs = identity.list_region_subscriptions(tenancy).data
-            home = next((s.region_name for s in subs if getattr(s, "is_home_region", False)), "")
+            # 首选 is_home_region 标记；部分 SDK 版本该字段缺失，回退到
+            # 订阅列表第一个 region（OCI 通常把 home region 排在最前）。
+            home = ""
+            for s in subs:
+                if getattr(s, "is_home_region", False):
+                    home = getattr(s, "region_name", "") or ""
+                    break
+            if not home and subs:
+                home = getattr(subs[0], "region_name", "") or ""
             if home:
                 self._home_region_cache[tenancy] = home
-            return home or ""
-        except Exception:  # noqa: BLE001 查询失败就返回空，回退到凭证 region
+            return home
+        except Exception as exc:  # noqa: BLE001 查询失败留痕，返回空由调用方回退凭证 region
+            emit(
+                "warning",
+                f"Home Region 自动识别失败（{type(exc).__name__}）：请在账号凭证手动填写 home_region，"
+                "否则费用/流量查询可能 404。",
+                provider=self.type,
+            )
             return ""
 
     @staticmethod
@@ -598,23 +615,40 @@ class OracleProvider(BaseProvider):
             # Usage API 优先：它带 currency 字段，能可靠换算成美元。
             # Budget.actual_spend 没有币种字段（SDK 模型确认），假设美元会算错，
             # 仅作为对照参考，不作为熔断主依据。
+            #
+            # 关键：Usage 查询失败（尤其 404 NotAuthorizedOrNotFound，多为 home region
+            # 未配置）不能中断整个核对，否则 Budget 兜底完全不执行，只会打印
+            # "预算核对失败：{...404...}" 而拿不到任何费用数据。
             if usage is not None:
-                by_currency = self._usage_cost_by_currency(usage, compartment)
-                for cur, val in by_currency.items():
-                    usd = to_usd(val, cur, rates)
-                    if cur.upper() != "USD" and val:
-                        emit("info", f"账单币种 {cur} {val:.4f} → 折合 ${usd:.4f}（汇率 1USD={rates.get(cur.upper(), 1):g}）",
+                try:
+                    by_currency = self._usage_cost_by_currency(usage, compartment)
+                    for cur, val in by_currency.items():
+                        usd = to_usd(val, cur, rates)
+                        if cur.upper() != "USD" and val:
+                            emit("info", f"账单币种 {cur} {val:.4f} → 折合 ${usd:.4f}（汇率 1USD={rates.get(cur.upper(), 1):g}）",
+                                 provider=self.type)
+                        amount += usd
+                except Exception as ue:  # noqa: BLE001
+                    msg = str(ue)
+                    if "404" in msg or "NotAuthorizedOrNotFound" in msg:
+                        emit("warning",
+                             "Usage API 404：费用数据只在租户 Home Region 提供，"
+                             "请在该账号凭证填写 home_region（如 us-ashburn-1）。将尝试 Budgets 兜底。",
                              provider=self.type)
-                    amount += usd
+                    else:
+                        emit("warning", f"Usage API 查询失败：{msg[:160]}，将尝试 Budgets 兜底。", provider=self.type)
             # Budgets API 仅在没有 Usage 数据时兜底（此时无法获知币种，只能原样用）
             if amount <= 0 and budget_client is not None:
-                budgets = budget_client.list_budgets(compartment_id=compartment).data
-                for b in budgets:
-                    if b.actual_spend is not None:
-                        amount = max(amount, float(b.actual_spend))
-                if amount > 0:
-                    emit("warning", f"Usage 无数据，用 Budget.actual_spend ${amount:.4f} 兜底（该值币种未知，若为 SGD 等非美元会偏高）",
-                         provider=self.type)
+                try:
+                    budgets = budget_client.list_budgets(compartment_id=compartment).data
+                    for b in budgets:
+                        if b.actual_spend is not None:
+                            amount = max(amount, float(b.actual_spend))
+                    if amount > 0:
+                        emit("warning", f"Usage 无数据，用 Budget.actual_spend ${amount:.4f} 兜底（该值币种未知，若为 SGD 等非美元会偏高）",
+                             provider=self.type)
+                except Exception as be:  # noqa: BLE001
+                    emit("warning", f"Budgets API 兜底也失败：{str(be)[:160]}。请检查 home_region 与账单权限。", provider=self.type)
         except Exception as exc:  # noqa: BLE001
             emit("warning", f"预算核对失败：{str(exc)[:200]}", provider=self.type)
             return 0.0, False
@@ -947,7 +981,15 @@ class OracleProvider(BaseProvider):
                 granularity="TOTAL", compartment_id=compartment, query_type="USAGE",
             )
             resp = usage.request_summarized_usages(request_summarized_usages_details=req)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "404" in msg or "NotAuthorizedOrNotFound" in msg:
+                emit("warning",
+                     "流量查询 API 404：数据只在租户 Home Region 提供，"
+                     "请在该账号凭证填写 home_region（如 us-ashburn-1）。",
+                     provider=self.type)
+                raise
+            # SDK 版本差异：部分版本无 create_query_details，改用 dict 直接传
             resp = usage.request_summarized_usages(request_summarized_usages_details=req_kwargs)
 
         seen: set[tuple] = set()

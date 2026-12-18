@@ -358,10 +358,12 @@ def reschedule_mail_job() -> None:
         return
     interval = mailwatch.get_mail_interval()
     try:
-        _scheduler.reschedule_job(
-            MAIL_JOB, "interval", seconds=interval,
-            next_run_time=datetime.now() + timedelta(seconds=interval),
-        )
+        # APScheduler 3.11 签名：reschedule_job(job_id, jobstore=None, trigger=None, **trigger_args)
+        # 第二个位置参数是 jobstore，不是 trigger；必须用关键字传 trigger，否则
+        # trigger 回退为 None → date 触发器，seconds 传给 DateTrigger 会报错。
+        # 不要传 next_run_time：它会被当作 trigger_args 传给 IntervalTrigger 而报错；
+        # reschedule_job 内部已按新 trigger 从当前时刻自动计算下次触发时间。
+        _scheduler.reschedule_job(MAIL_JOB, trigger="interval", seconds=interval)
         emit("info", f"邮箱检查周期已更新为 {interval} 秒", provider="mailwatch")
     except Exception as exc:  # noqa: BLE001
         emit("warning", f"邮箱周期更新失败：{str(exc)[:120]}", provider="mailwatch")
@@ -400,10 +402,8 @@ def reschedule_cloud_job() -> None:
     finally:
         db.close()
     try:
-        _scheduler.reschedule_job(
-            CLOUD_JOB, "interval", seconds=interval,
-            next_run_time=datetime.now() + timedelta(seconds=interval),
-        )
+        # trigger 必须用关键字传，详见 reschedule_mail_job 注释（APScheduler 3.11 签名）
+        _scheduler.reschedule_job(CLOUD_JOB, trigger="interval", seconds=interval)
         emit("info", f"云状态刷新周期已更新为 {interval} 秒", provider="system")
     except Exception as exc:  # noqa: BLE001
         emit("warning", f"云状态刷新周期更新失败：{str(exc)[:120]}", provider="system")
