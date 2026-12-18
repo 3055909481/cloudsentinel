@@ -30,6 +30,34 @@
       </div>
     </div>
 
+    <!-- 邮箱监控健康状态 -->
+    <div class="card" style="margin-bottom: 18px">
+      <div class="row between wrap gap" style="margin-bottom: 12px">
+        <div class="row gap" style="align-items:center">
+          <h3 class="section-title" style="margin:0">邮箱监控状态</h3>
+          <span class="badge" :class="mailHealthy ? 'success' : (mail.last_status === 'never' ? 'muted' : 'warning')">
+            <span class="dot" :class="mailHealthy ? 'success' : (mail.last_status === 'never' ? '' : 'warning')"></span>
+            {{ mailHealthy ? '正常' : (mail.last_status === 'never' ? '从未运行' : '异常') }}
+          </span>
+        </div>
+        <button :disabled="checking" @click="doCheckMail">{{ checking ? '检查中…' : '立即检查' }}</button>
+      </div>
+      <div class="detail-grid">
+        <span class="detail-k">上次成功</span><span class="detail-v">{{ fmtFull(mail.last_success) }}</span>
+        <span class="detail-k">上次尝试</span><span class="detail-v">{{ fmtFull(mail.last_check) }}</span>
+        <span class="detail-k">上次结果</span><span class="detail-v">{{ mail.last_message || '—' }}</span>
+        <span class="detail-k">连续失败</span><span class="detail-v">{{ mail.consecutive_failures || 0 }} 次</span>
+        <span class="detail-k">检查间隔</span><span class="detail-v">{{ mail.check_interval || 180 }} 秒</span>
+        <span class="detail-k">退避至</span><span class="detail-v">{{ fmtFull(mail.backoff_until) }}</span>
+      </div>
+      <div v-if="!mailHealthy && mail.reason" class="hint" style="margin-top: 10px; color: var(--warning)">
+        {{ mail.reason }}
+      </div>
+      <div class="hint" style="margin-top: 8px">
+        正常运行时每 {{ mail.check_interval || 180 }} 秒自动扫描一次超支邮件；「立即检查」可跳过退避手动验证一次。
+      </div>
+    </div>
+
     <div v-if="b.tripped" class="card" style="border-color: var(--danger); margin-bottom: 18px">
       <div class="row between wrap gap">
         <div>
@@ -91,14 +119,31 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 
 const emit = defineEmits(['toast'])
 const b = ref({})
 const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7, keywords: '' })
+const mail = ref({})
+const mailHealthy = ref(false)
+const checking = ref(false)
 function fmt(ts) { return ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '从未' }
 function fmtFull(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—' }
+function loadMailStatus() {
+  api.mailStatus().then(r => { mail.value = r; mailHealthy.value = !!r.healthy }).catch(() => {})
+}
+async function doCheckMail() {
+  if (checking.value) return
+  checking.value = true
+  try {
+    const r = await api.checkMailNow()
+    if (r.status === 'error') emit('toast', '检查失败：' + (r.error || '未知错误'))
+    else if (r.status === 'tripped') emit('toast', '命中超支邮件，熔断已触发')
+    else emit('toast', `检查完成：扫描 ${r.scanned ?? 0} 封`)
+  } catch (e) { emit('toast', e.message) }
+  finally { checking.value = false; loadMailStatus(); load() }
+}
 function load() {
   api.breaker().then(async r => {
     b.value = r
@@ -110,6 +155,7 @@ function load() {
       cfg.value.keywords = Array.isArray(val) ? val.join(', ') : (typeof val === 'string' ? val : '')
     } catch (e) { /* 关键词读取失败不阻断页面 */ }
   }).catch(e => emit('toast', e.message))
+  loadMailStatus()
 }
 async function saveConfig() {
   try {
@@ -127,5 +173,10 @@ async function doReset() {
   if (!confirm('确认人工解除熔断？解除后任务仍处于暂停状态。')) return
   try { await api.resetBreaker(); emit('toast', '已解除'); window.dispatchEvent(new Event('breaker-changed')); load() } catch (e) { emit('toast', e.message) }
 }
-onMounted(load)
+let mailTimer
+onMounted(() => {
+  load()
+  mailTimer = setInterval(loadMailStatus, 30000)  // 每 30 秒刷新邮箱监控状态
+})
+onUnmounted(() => clearInterval(mailTimer))
 </script>

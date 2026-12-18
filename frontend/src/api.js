@@ -60,6 +60,8 @@ export const api = {
   trip: (reason, source) => request(`/api/breaker/trip?reason=${encodeURIComponent(reason)}&source=${source || 'manual'}`, { method: 'POST' }),
   resetBreaker: () => request('/api/breaker/reset', { method: 'POST' }),
   testEmail: () => request('/api/breaker/test-email', { method: 'POST' }),
+  mailStatus: () => request('/api/breaker/mail-status'),
+  checkMailNow: () => request('/api/breaker/check-mail-now', { method: 'POST' }),
 
   events: (limit = 50) => request(`/api/events?limit=${limit}`),
   clearEvents: (params = {}) => {

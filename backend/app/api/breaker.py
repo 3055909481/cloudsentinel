@@ -53,3 +53,24 @@ def test_email():
         "这是一封测试邮件。如果你收到，说明邮件通知通道配置正确。",
     )
     return {"ok": sent}
+
+
+@router.get("/mail-status")
+def mail_status():
+    """邮箱监控健康状态：上次成功时间、连续失败、退避剩余、是否健康。"""
+    from .. import mailwatch
+
+    return mailwatch.get_status()
+
+
+@router.post("/check-mail-now")
+def check_mail_now():
+    """手动立即执行一次邮箱扫描（忽略退避），返回本次结果。
+
+    供面板「立即检查」按钮使用，验证邮箱通道是否正常。
+    """
+    from .. import mailwatch
+
+    # 临时清除退避，强制检查一次；检查逻辑内部会自行重建退避状态
+    mailwatch._skip_until = 0.0
+    return mailwatch.check_mail()
