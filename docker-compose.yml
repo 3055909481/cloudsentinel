@@ -10,6 +10,8 @@ services:
       - ./data:/app/data
     environment:
       # 必需：修改为你自己的密钥，用于加密存储的账号凭证
+      # 时区：让面板时间与北京时间一致（默认 Asia/Shanghai）
+      TZ: "${TZ:-Asia/Shanghai}"
       PANEL_SECRET_KEY: "${PANEL_SECRET_KEY:?请在 .env 中设置 PANEL_SECRET_KEY}"
       # 面板登录密码：留空时自动生成并写入 data/panel_password.txt
       PANEL_PASSWORD: "${PANEL_PASSWORD:-}"

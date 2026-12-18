@@ -31,12 +31,16 @@ def _is_tripped(db: Session) -> bool:
     return bool(state and state.tripped)
 
 
-def run_task_once(task_id: int) -> None:
-    """执行一次抢机任务（供调度器与手动触发共用）。"""
+def run_task_once(task_id: int, force: bool = False) -> None:
+    """执行一次抢机任务（供调度器与手动触发共用）。
+
+    force=True 时忽略 enabled/paused，用于面板「执行」按钮手动触发；
+    熔断与限流冷却仍然尊重，避免手动操作绕过安全机制。
+    """
     db = SessionLocal()
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
-        if not task or not task.enabled or task.status == "paused":
+        if not task or (not force and (not task.enabled or task.status == "paused")):
             return
         if _is_tripped(db):
             return
@@ -275,6 +279,12 @@ def stop() -> None:
 
 
 def trigger_now(task_id: int) -> None:
-    """手动立即执行一次（异步）。"""
+    """手动立即执行一次（异步），force=True 忽略暂停状态。"""
     if _scheduler is not None:
-        _scheduler.add_job(run_task_once, "date", args=[task_id], id=f"manual:{task_id}:{time.time()}")
+        _scheduler.add_job(
+            run_task_once, "date", args=[task_id, True],
+            id=f"manual:{task_id}:{time.time()}",
+        )
+    else:
+        # 调度器未启动时直接同步执行，避免按钮看起来"没反应"
+        run_task_once(task_id, force=True)
