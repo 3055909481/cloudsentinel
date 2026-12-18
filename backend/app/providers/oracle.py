@@ -75,7 +75,7 @@ class OracleProvider(BaseProvider):
             {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
              "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
             {"key": "shape", "label": "单规格（候选为空时生效）", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
-            {"key": "region", "label": "区域 (region)", "type": "text", "placeholder": "ap-tokyo-1"},
+            {"key": "region", "label": "区域 (region)（留空用账号主区域）", "type": "text", "placeholder": "留空则用账号凭证里的 region，如 ap-tokyo-1"},
             {"key": "availability_domains", "label": "可用域（逗号分隔，留空自动探测）", "type": "text"},
             {"key": "allow_high_spec", "label": "允许高规格 3+18 / 4+24（可能计费）", "type": "switch", "default": False},
             {"key": "subnet_id", "label": "子网 OCID（留空自动探测）", "type": "text"},
@@ -126,8 +126,7 @@ class OracleProvider(BaseProvider):
             ok, err = self._validate_shape(shape, allow_high)
             if not ok:
                 return False, err
-        if not config.get("region"):
-            return False, "请填写区域 region"
+        # region 可选：留空时在 _clients() 中回退到账号凭证里的 region（账户主区域）
         return True, ""
 
     # ---------- OCI 客户端 ----------
@@ -151,15 +150,28 @@ class OracleProvider(BaseProvider):
     def _clients(self, credentials: dict[str, Any], region: str | None = None):
         import oci  # 惰性导入
 
+        # OCI SDK 2.x 的 Signer 签名：
+        #   Signer(tenancy, user, fingerprint, private_key_file_location,
+        #          pass_phrase=None, private_key_content=None)
+        # 凭证里存的是 PEM 文本内容（非文件路径），所以必须走 private_key_content。
         signer = oci.signer.Signer(
-            tenancy=credentials["tenancy_ocid"],
-            user=credentials["user_ocid"],
-            fingerprint=credentials["fingerprint"],
-            private_key=credentials["private_key"],
-            private_key_passphrase=credentials.get("private_key_passphrase") or "",
+            credentials["tenancy_ocid"],     # tenancy
+            credentials["user_ocid"],        # user
+            credentials["fingerprint"],      # fingerprint
+            "",                              # private_key_file_location：位置必填，空占位即可
+            credentials.get("private_key_passphrase") or None,  # pass_phrase
+            private_key_content=credentials["private_key"],     # 凭证存 PEM 文本，走 content
         )
         region = region or credentials.get("region")
-        cfg = {"region": region, "user": credentials["user_ocid"], "tenancy": credentials["tenancy_ocid"]}
+        # validate_config 要求 key_file/fingerprint 存在；signer 已显式传入，
+        # key_file 不会被真正读取，仅用于通过配置校验。
+        cfg = {
+            "region": region,
+            "user": credentials["user_ocid"],
+            "tenancy": credentials["tenancy_ocid"],
+            "fingerprint": credentials["fingerprint"],
+            "key_file": "",  # 占位：私钥走 signer 的 private_key_content
+        }
         retry = self._retry_strategy(oci)
         compute = oci.core.ComputeClient(cfg, signer=signer, retry_strategy=retry)
         identity = oci.identity.IdentityClient(cfg, signer=signer)
@@ -168,7 +180,11 @@ class OracleProvider(BaseProvider):
         except Exception:  # noqa: BLE001 老版本 SDK 可能无 budget 模块
             budget = None
         try:
-            usage = oci.usage_api.UsageApiClient(cfg, signer=signer)
+            # SDK 2.x 类名为 UsageapiClient（不是 UsageApiClient）
+            usage_cls = getattr(oci.usage_api, "UsageapiClient", None) or getattr(
+                oci.usage_api, "UsageApiClient", None
+            )
+            usage = usage_cls(cfg, signer=signer) if usage_cls else None
         except Exception:  # noqa: BLE001
             usage = None
         return compute, identity, budget, usage
@@ -329,6 +345,58 @@ class OracleProvider(BaseProvider):
         result = self.probe_capacities(compute, tenancy_ocid, ad, [parsed])
         return result.get(parsed["label"], "UNKNOWN")
 
+    def _within_free_quota(self, compute, compartment: str, chosen: dict[str, Any]) -> bool:
+        """创建前检查免费额度：现有实例 + 目标规格不能叠加超限。
+
+        - AMD E2.1.Micro：最多 2 台（Always Free 上限）
+        - ARM A1.Flex：普通档总量 ≤ 2 OCPU / 12GB；高规格档（PAYG 免费额度）≤ 4/24
+        探测异常时返回 True（放行），避免探测故障阻断抢机。
+        """
+        try:
+            instances = [
+                i for i in compute.list_instances(compartment_id=compartment).data
+                if getattr(i, "lifecycle_state", "") not in ("TERMINATED", "TERMINATING")
+            ]
+            if chosen["arch"] == "x86_64":
+                amd_count = sum(
+                    1 for i in instances
+                    if getattr(i, "shape", "") == "VM.Standard.E2.1.Micro"
+                )
+                if amd_count >= 2:
+                    try:
+                        emit("warning", f"已有 {amd_count} 台 AMD 免费机，达到 Always Free 上限，跳过", provider=self.type)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return False
+                return True
+
+            # ARM：累计现有 A1.Flex 的 OCPU / 内存
+            ocpu_used = mem_used = 0.0
+            for i in instances:
+                if getattr(i, "shape", "") != "VM.Standard.A1.Flex":
+                    continue
+                sc = getattr(i, "shape_config", None)
+                ocpu_used += float(getattr(sc, "ocpus", 0) or 0)
+                mem_used += float(getattr(sc, "memory_in_gbs", 0) or 0)
+            target_ocpu = float(chosen.get("ocpu") or 0)
+            target_mem = float(chosen.get("mem") or 0)
+            # 高规格档按 4/24 判断，普通档按 2/12
+            limit_ocpu, limit_mem = (4, 24) if target_ocpu > 2 else (2, 12)
+            if ocpu_used + target_ocpu > limit_ocpu or mem_used + target_mem > limit_mem:
+                try:
+                    emit(
+                        "warning",
+                        f"ARM 免费额度保护：现有 {ocpu_used:g}/{mem_used:g}，"
+                        f"加目标 {target_ocpu:g}/{target_mem:g} 超过上限 {limit_ocpu}/{limit_mem}，跳过",
+                        provider=self.type,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+            return True
+        except Exception:  # noqa: BLE001 探测失败放行，交给后续 launch 兜底
+            return True
+
     def attempt(self, task: Task, account: Account, credentials: dict[str, Any]) -> AttemptResult:
         ok, err = self.validate(task.config)
         if not ok:
@@ -395,6 +463,17 @@ class OracleProvider(BaseProvider):
             shape_config = LaunchInstanceShapeConfigDetails(
                 ocpus=parsed["ocpu"],
                 memory_in_gbs=parsed["mem"],
+            )
+
+        # 免费额度保护：创建前累计现有实例资源，超过免费上限就不抢，
+        # 防止旧机未终止干净时叠加规格导致计费（参考 oracle-watch 实战设计）。
+        if not self._within_free_quota(compute, compartment, chosen):
+            return AttemptResult(
+                ok=True,
+                in_stock=False,
+                message="免费额度已满（现有实例叠加后超限），跳过创建",
+                detail={"ad": ad, "shape": chosen["label"], "reason": "quota_guard"},
+                kind="capacity",
             )
 
         ssh_key = credentials.get("ssh_public_key") or cfg.get("ssh_public_key") or ""

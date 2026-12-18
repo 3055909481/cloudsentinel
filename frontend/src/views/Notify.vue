@@ -35,8 +35,10 @@
         <div class="field"><label>邮箱账号</label><input v-model="imap.user" /></div>
         <div class="field"><label>授权码</label><input type="password" v-model="imap.password" /></div>
         <div class="field"><label>回溯天数</label><input type="number" v-model.number="imap.lookback_days" /></div>
+        <div class="field"><label>发件人域名白名单（逗号分隔，留空=不限制）</label><input v-model="imap.sender_domains" placeholder="oracle.com, oraclecloud.com" /></div>
+        <div class="field"><label>暗号 TRIGGER_TOKEN（可选，防伪造告警）</label><input v-model="imap.trigger_token" placeholder="如 guard-x7k9p2，留空则不校验" /></div>
         <button class="primary" @click="saveImap">保存监控配置</button>
-        <div class="hint" style="margin-top: 10px">扫描最近 N 天邮件，命中熔断关键词即触发全局熔断。关键词在「设置」页配置。</div>
+        <div class="hint" style="margin-top: 10px">命中条件三重校验：① 发件人域名在白名单 ② 主题/正文含熔断关键词 ③ 若填了暗号则必须含暗号。把暗号写进 OCI 预算名称（如 guard-x7k9p2），告警邮件会带上，别人伪造邮件也触发不了。熔断关键词在「设置」页配置。</div>
       </div>
     </div>
   </div>
@@ -48,7 +50,7 @@ import { api } from '../api'
 
 const emit = defineEmits(['toast'])
 const smtp = ref({ host: '', port: 465, user: '', password: '', use_ssl: true })
-const imap = ref({ host: '', port: 993, user: '', password: '', use_ssl: true, lookback_days: 1 })
+const imap = ref({ host: '', port: 993, user: '', password: '', use_ssl: true, lookback_days: 1, sender_domains: 'oracle.com, oraclecloud.com', trigger_token: '' })
 const receiver = ref('')
 
 async function load() {
@@ -58,7 +60,13 @@ async function load() {
     const r = await api.getSetting('notify_email')
     receiver.value = Array.isArray(r) ? r.join(', ') : (typeof r === 'string' ? r : (r?.value || ''))
     const i = await api.getSetting('imap_config') || {}
-    imap.value = { host: i.host || '', port: i.port || 993, user: i.user || '', password: i.password || '', use_ssl: i.use_ssl !== false, lookback_days: i.lookback_days || 1 }
+    const domains = i.sender_domains
+    imap.value = {
+      host: i.host || '', port: i.port || 993, user: i.user || '', password: i.password || '',
+      use_ssl: i.use_ssl !== false, lookback_days: i.lookback_days || 1,
+      sender_domains: Array.isArray(domains) ? domains.join(', ') : (domains || 'oracle.com, oraclecloud.com'),
+      trigger_token: i.trigger_token || ''
+    }
   } catch (e) { emit('toast', e.message) }
 }
 async function save() {

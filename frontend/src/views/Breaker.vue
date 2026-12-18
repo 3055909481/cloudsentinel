@@ -61,6 +61,11 @@
           <input type="number" step="0.01" v-model.number="cfg.budget_limit" />
           <div class="hint">Oracle 2026 年 6 月已把 ARM 免费额度减半到 2+12，PAYG 上更高规格可能计费，建议设置较低阈值</div>
         </div>
+        <div class="field">
+          <label>邮箱熔断关键词（逗号分隔，命中主题或正文即触发）</label>
+          <input v-model="cfg.keywords" placeholder="budget exceeded, 预算已超, 超出预算, 费用警告" />
+          <div class="hint">邮箱监控的触发源 B 使用这些关键词。发件人域名白名单与暗号在「通知中心」页配置。</div>
+        </div>
         <button class="primary" @click="saveConfig">保存参数</button>
 
         <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
@@ -91,17 +96,28 @@ import { api } from '../api'
 
 const emit = defineEmits(['toast'])
 const b = ref({})
-const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7 })
+const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7, keywords: '' })
 function fmt(ts) { return ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '从未' }
 function fmtFull(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—' }
 function load() {
-  api.breaker().then(r => {
+  api.breaker().then(async r => {
     b.value = r
-    cfg.value = { armed: r.armed, dry_run: r.dry_run, budget_limit: r.budget_limit }
+    cfg.value = { armed: r.armed, dry_run: r.dry_run, budget_limit: r.budget_limit, keywords: '' }
+    // 关键词存在设置项里，与「设置」页共用 breaker_keywords
+    try {
+      const kw = await api.getSetting('breaker_keywords')
+      const val = kw?.value ?? kw
+      cfg.value.keywords = Array.isArray(val) ? val.join(', ') : (typeof val === 'string' ? val : '')
+    } catch (e) { /* 关键词读取失败不阻断页面 */ }
   }).catch(e => emit('toast', e.message))
 }
 async function saveConfig() {
-  try { await api.updateBreaker(cfg.value); emit('toast', '参数已保存'); load() } catch (e) { emit('toast', e.message) }
+  try {
+    await api.updateBreaker(cfg.value)
+    const list = (cfg.value.keywords || '').split(',').map(x => x.trim()).filter(Boolean)
+    await api.setSetting('breaker_keywords', { value: list })
+    emit('toast', '参数已保存'); load()
+  } catch (e) { emit('toast', e.message) }
 }
 async function doTrip() {
   if (!confirm('确认立即触发熔断？将停止所有实例并暂停全部任务。')) return

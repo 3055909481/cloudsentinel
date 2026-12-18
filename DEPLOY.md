@@ -4,6 +4,79 @@
 
 ---
 
+## 快速开始（用现成镜像，推荐）
+
+镜像已构建好并公开在 GHCR，**无需上传源码、无需本地构建**。在 iStoreOS SSH 上执行 5 步即可：
+
+```bash
+# 1. 创建目录
+# 有外接硬盘/U盘（推荐）：挂到 /mnt 后再建目录，刷机/恢复出厂都不丢，空间也大
+mkdir -p /mnt/sda1/cloudsentinel && cd /mnt/sda1/cloudsentinel
+# 没有外接硬盘：退回根分区（重启保留，但恢复出厂会清空）
+# mkdir -p /opt/cloudsentinel && cd /opt/cloudsentinel
+
+# 2. 生成加密密钥（输出记下来，备份 .env 时要一起保存，之后不能变）
+openssl rand -hex 32
+
+# 3. 写 .env（把上一步的输出替换 <粘贴密钥>）
+# PANEL_PASSWORD 可留空，首次启动自动生成随机密码（见日志 / data/panel_password.txt）
+cat > .env <<'EOF'
+PANEL_SECRET_KEY=<粘贴密钥>
+PANEL_PASSWORD=你的强密码
+DRY_RUN=true
+BUDGET_CHECK_INTERVAL=600
+MAIL_CHECK_INTERVAL=60
+ARM_ALLOW_HIGH_SPEC=false
+EOF
+
+# 4. 写 docker-compose.yml（固定版本 1.1.0，需 latest 可自行替换标签）
+cat > docker-compose.yml <<'EOF'
+services:
+  cloudsentinel:
+    image: ghcr.io/3055909481/cloudsentinel:1.1.0
+    container_name: cloudsentinel
+    restart: unless-stopped
+    ports:
+      - "8899:8899"
+    volumes:
+      - ./data:/app/data
+    environment:
+      PANEL_SECRET_KEY: "${PANEL_SECRET_KEY}"
+      PANEL_PASSWORD: "${PANEL_PASSWORD:-}"
+      DRY_RUN: "${DRY_RUN:-true}"
+      BUDGET_CHECK_INTERVAL: "${BUDGET_CHECK_INTERVAL:-600}"
+      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-60}"
+      ARM_ALLOW_HIGH_SPEC: "${ARM_ALLOW_HIGH_SPEC:-false}"
+EOF
+
+# 5. 启动（仓库公开，无需 docker login）
+docker compose up -d
+docker compose ps
+```
+
+浏览器打开 `http://<iStoreOS地址>:8899`，用 `.env` 里的 `PANEL_PASSWORD` 登录。首次务必保持 `DRY_RUN=true` 演练，确认邮件/熔断链路后再改 false。
+
+### 关于目录选择：/opt 还是 /mnt
+
+- **`/opt`**：iStoreOS 根分区（overlayfs），重启保留，但**恢复出厂/刷机会清空**，空间受根分区限制。
+- **`/mnt`**：外接硬盘/U 盘挂载点，空间大、刷机不丢。有外接硬盘就放这里，数据卷 `./data` 会跟着落在硬盘上。
+- 程序文件（compose / .env）只有几 KB，放哪都行；**真正要紧的是 data 目录**（数据库 + 加密凭证 + 随机密码），长期运行建议放 `/mnt`。
+
+### 关于"为什么要手动写 .env，不能全在 Web 配"
+
+要分清两类配置：
+
+| 类型 | 配置内容 | 在哪配 | 原因 |
+|---|---|---|---|
+| **部署引导配置** | `PANEL_SECRET_KEY`、`PANEL_PASSWORD`、`DRY_RUN`、端口、数据卷路径 | 容器启动前，手动写 `.env` / compose | **Web 还没起来**，无法在页面上配；且这些是容器启动的入参 |
+| **业务配置** | Oracle 账号密钥、邮箱 SMTP/IMAP、预算阈值、熔断关键词、抢机任务、通知渠道 | **全部在 Web 面板配** | 存在数据库里，页面操作即可，无需碰文件 |
+
+也就是说，只有 **3 个变量**需要手动写一次（其中 `PANEL_SECRET_KEY` 定了之后永不再动），其余全部在 Web 上完成。这是 Docker 应用的通用模式——引导配置在启动前，业务配置在 UI 里。
+
+详细初始化与排错见下方正文。**下方第 2、4 节的"上传源码 + 本地构建"仅在你打算改代码时使用，用现成镜像可跳过。**
+
+---
+
 ## 目录
 
 1. [环境准备](#1-环境准备)
@@ -133,11 +206,11 @@ openssl rand -hex 32
 ```ini
 PANEL_SECRET_KEY=<粘贴随机密钥>      # 必改，且之后不要变，否则已存凭证无法解密
 PANEL_PASSWORD=                       # 面板登录密码，强烈建议设置；留空则自动生成随机密码
-GRAB_INTERVAL=60                      # 抢机间隔（秒）
+GRAB_INTERVAL=60                      # 全局兜底间隔（秒）；Oracle 任务默认 300 秒，以任务配置为准
 BUDGET_CHECK_INTERVAL=600             # 预算检查间隔（秒）
 MAIL_CHECK_INTERVAL=60                # 邮箱检查间隔（秒）
 ARM_ALLOW_HIGH_SPEC=false             # 保持 false：只抢 1+6 / 2+12
-DRY_RUN=false                         # 首次部署建议先 true 演练，确认链路后再改 false
+DRY_RUN=true                          # 首次部署先 true 演练，确认链路后再改 false
 ```
 
 > 首次部署强烈建议 `DRY_RUN=true` 跑几天，确认预算/邮件告警链路通畅后再切 false。
@@ -255,15 +328,53 @@ ports:
 
 ### 6.1 账号与密钥
 
+**先明确一件事**：OCI 的访问权限**不在本面板里配**，也不在代码里配——在 **Oracle Cloud 控制台的 IAM** 里配。面板只填凭证（身份），能调用哪些 API 由 OCI 侧的 Policy（权限）决定。分两步：
+
+#### 第一步：生成 API Key（凭证）
+
+1. 登录 OCI 控制台 → 右上角头像 → **User settings** → **Tokens and keys** → **API Keys** → **Add API Key**
+2. 选 **Generate API key pair** → **Download private key**（`.pem`，只此一次可下载，务必存好）
+3. 点 **Add**，弹出 **Configuration file preview**，里面有 `user` / `fingerprint` / `tenancy` / `region` 四项，复制留存
+4. 若是管理员给别的账号加：控制台 → **Identity & Security → Domains → Users** → 选中用户 → **Resources → API keys**
+5. 注意 Identity Domain 用户的 **User capabilities** 必须勾选 **API keys**，否则密钥不可用
+
+#### 第二步：授予 IAM Policy（权限）
+
+控制台 → **Identity & Security → Policies** → **Create Policy**，放在根 compartment（tenancy），把 `<组名>` 换成该用户所属 IAM 组、`<compartment名>` 换成实例所在的 compartment（若实例建在根目录，把 `in compartment <compartment名>` 改成 `in tenancy`）：
+
+```
+Allow group <组名> to manage instance-family in compartment <compartment名>
+Allow group <组名> to use volume-family in compartment <compartment名>
+Allow group <组名> to use virtual-network-family in compartment <compartment名>
+Allow group <组名> to read app-catalog-listing in tenancy
+Allow group <组名> to manage compute-capacity-reports in tenancy
+Allow group <组名> to read usage-budgets in tenancy
+Allow group <组名> to read usage-report in tenancy
+```
+
+逐条对应本项目用到的 API：
+
+| 语句 | 用途 |
+|---|---|
+| `manage instance-family` | launch / 查询 / STOP 实例（熔断停机） |
+| `use volume-family` | 创建并挂载引导卷 |
+| `use virtual-network-family` | 列出并使用已有 VCN / 子网 |
+| `read app-catalog-listing` | 读取平台镜像 |
+| **`manage compute-capacity-reports`** | **容量探测（最容易漏！缺它则探测失败、退化为直接 launch）** |
+| `read usage-budgets` | 读预算金额（熔断查账） |
+| `read usage-report` | 用 Usage API 查本月费用（USD） |
+
+> 权限动词从小到大：`inspect` < `read` < `use` < `manage`。创建实例必须是 `manage instance-family`，`use` 只能操作已有实例。预算和用量两条**必须写 `in tenancy`**——官方规定所有预算都在根 compartment，授予根以外无意义。
+
+#### 第三步：面板里填凭证
+
 进入「账号与密钥」→ 新建账号：
 
 - **Oracle Cloud**（抢机必填）：
-  - User OCID、Tenancy OCID、API Key Fingerprint、Region（如 `ap-tokyo-1`）
-  - Private Key：OCI 控制台生成的 PEM 私钥，整段粘贴
-  - Compartment OCID：可选，留空则用 Tenancy
+  - User OCID、Tenancy OCID、API Key Fingerprint、Region（如 `ap-tokyo-1`）— 来自第一步的配置预览
+  - Private Key：第一步下载的 `.pem` 私钥，整段粘贴
+  - Compartment OCID：可选，留空则用 Tenancy（需与 Policy 里的 compartment 对应）
   - 保护实例 OCID：熔断时不停这些实例（防止停掉面板自身所在的机器）
-
-> OCI 密钥生成：OCI 控制台 → 用户 → API Keys → Add API Key → 下载私钥和指纹。
 
 ### 6.2 通知中心
 
@@ -273,7 +384,20 @@ ports:
 2. 填入发件邮箱和**授权码**（不是登录密码）。
 3. 填收件邮箱（多个用逗号分隔）。
 4. 点「发送测试邮件」确认收到。
-5. 配置 IMAP 监控（QQ `imap.qq.com:993`，163 `imap.163.com:993`），填同一授权码。
+5. 配置 IMAP 监控（QQ `imap.qq.com:993`，163 `imap.163.com:993`），填同一授权码。163/126 邮箱会自动发送 IMAP ID 自报家门，无需额外配置。
+6. **发件人域名白名单**：默认 `oracle.com, oraclecloud.com`，只认 Oracle 官方告警邮件，防伪造。
+7. **暗号 TRIGGER_TOKEN（推荐）**：填一个 ≥6 位随机串（如 `guard-x7k9p2`），并在 OCI 控制台把预算名称改成含这个暗号（如 `guard-x7k9p2`）。告警邮件会带上预算名，只有含暗号的邮件才触发——别人伪造邮件也触发不了。留空则不校验。
+
+> **邮箱熔断命中条件（三重校验，全部满足）**：① 发件人域名在白名单 ② 主题或正文含熔断关键词 ③ 若填了暗号则正文含暗号。任一不满足都忽略。
+
+### 6.2.1 熔断关键词在哪配
+
+**熔断关键词有两个入口，改的是同一份配置**（在「预算与熔断」页或「设置」页改都行，自动同步）：
+
+- 「预算与熔断」→ 熔断参数 → **邮箱熔断关键词**（推荐，就在熔断面板里）
+- 「设置」页 → 熔断关键词
+
+默认关键词：`budget exceeded` / `budget alert` / `over budget` / `预算已超` / `超出预算` / `费用警告` 等，逗号分隔可自行增删。**如果这里为空，邮箱监控不会触发**——改动后记得点保存。
 
 ### 6.3 预算与熔断
 
@@ -289,8 +413,11 @@ ports:
 - 选择平台（Oracle）和规格：
   - 默认可用 `AMD E2.1.Micro`、`ARM 1+6`、`ARM 2+12`
   - `ARM 3+18 / 4+24` 需勾选 `allow_high_spec`（可能计费，谨慎）
-- 关联账号、设置间隔（建议 45~60 秒）。
-- 启动后可在「概览仪表盘」看到实时状态。
+  - 也可在 `candidates` 里填多个候选规格（如 `A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro`），**一次容量探测覆盖全部规格**，按优先级抢第一个有货的
+- 关联账号、设置间隔（**默认 300 秒**，下限 120 秒；低于 120 秒易触发 OCI 风控）。命中限流会自动冷却 15 分钟起并指数退避。
+- **区域 (region) 可留空**：留空时自动使用账号凭证里填的 region（账户主区域）；要抢其他区域才在此单独指定。
+- **免费额度保护**：创建前自动统计现有实例资源——AMD 已有 2 台不再抢；ARM 现有 + 目标叠加超过免费上限（普通档 2/12、高规格档 4/24）会跳过，防止旧机未终止干净时叠加规格产生费用。已终止（TERMINATED）的实例不计入。
+- 启动后可在「概览仪表盘」看到实时状态；限流冷却时任务列表会显示倒计时，可手动「解除冷却」。
 
 ### 6.5 兜底建议
 

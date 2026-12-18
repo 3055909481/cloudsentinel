@@ -16,21 +16,27 @@ from .events import emit
 from .models import Setting
 
 
-def _get_setting(key: str) -> dict:
+def _get_setting_raw(key: str):
+    """返回设置项的原始值（可能是 list / str / dict），避免格式转换丢数据。"""
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == key).first()
-        return row.value if row and isinstance(row.value, dict) else {}
+        return row.value if row else None
     finally:
         db.close()
 
 
 def _keywords() -> list[str]:
-    cfg = _get_setting("breaker_keywords") or {}
-    val = cfg.get("value", [])
-    if isinstance(val, str):
-        return [x.strip() for x in val.split(",") if x.strip()]
-    return [str(x) for x in val]
+    """兼容三种历史格式：裸 list、裸字符串、{"value": ...}。"""
+    raw = _get_setting_raw("breaker_keywords")
+    # 页面保存格式：{"value": [...]}
+    if isinstance(raw, dict):
+        raw = raw.get("value", [])
+    if isinstance(raw, str):
+        return [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
 
 
 def _decode(raw) -> str:
@@ -49,26 +55,87 @@ def _decode(raw) -> str:
     return "".join(out)
 
 
+DEFAULT_SENDER_DOMAINS = ["oracle.com", "oraclecloud.com"]
+
+
+def _sender_domain(raw: str) -> str:
+    """从 From 头里提取发件人域名。"""
+    addr = (raw or "").lower()
+    if "<" in addr and ">" in addr:
+        addr = addr.split("<")[-1].rstrip(">").strip()
+    return addr.rsplit("@", 1)[-1] if "@" in addr else ""
+
+
+def _domain_ok(domain: str, allowed: list[str]) -> bool:
+    if not allowed:  # 白名单为空 = 不限制
+        return True
+    return any(domain == d or domain.endswith("." + d) for d in allowed)
+
+
+def _body_of(msg) -> str:
+    texts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                payload = part.get_payload(decode=True)
+                if payload:
+                    texts.append(payload.decode(
+                        part.get_content_charset() or "utf-8", errors="ignore"))
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            texts.append(payload.decode(
+                msg.get_content_charset() or "utf-8", errors="ignore"))
+    return "\n".join(texts)[:20000]
+
+
 def check_mail() -> dict:
-    """执行一次邮箱扫描。返回结果字典。"""
-    cfg = _get_setting("imap_config") or {}
+    """执行一次邮箱扫描。命中超支邮件则调用 breaker.trip()。
+
+    防误触发三重校验（参考 oracle-watch 实战设计）：
+      1. 发件人域名白名单（默认 oracle.com / oraclecloud.com，可配）
+      2. 关键词命中（主题或正文）
+      3. 可选暗号 TRIGGER_TOKEN（配了则必须命中，防止伪造邮件）
+    """
+    cfg = _get_setting_raw("imap_config") or {}
+    if isinstance(cfg, dict) and "value" in cfg:  # 兼容页面保存格式
+        cfg = cfg.get("value") or {}
     host = cfg.get("host") or config.IMAP_HOST
     port = int(cfg.get("port") or config.IMAP_PORT)
     user = cfg.get("user") or config.IMAP_USER
     password = cfg.get("password") or config.IMAP_PASSWORD
     use_ssl = bool(cfg.get("use_ssl", True))
     lookback_days = int(cfg.get("lookback_days", 1))
+    trigger_token = str(cfg.get("trigger_token") or "").strip()
+    sender_domains = cfg.get("sender_domains") or DEFAULT_SENDER_DOMAINS
+    if isinstance(sender_domains, str):
+        sender_domains = [x.strip() for x in sender_domains.replace(";", ",").split(",") if x.strip()]
 
     if not all([host, user, password]):
         emit("warning", "IMAP 未配置完整，跳过邮箱监控", provider="mailwatch")
         return {"status": "skipped", "reason": "not_configured"}
 
     kws = _keywords()
+    if not kws:
+        emit("warning", "熔断关键词为空，邮箱监控不会触发；请在「设置」页配置关键词", provider="mailwatch")
     try:
         if use_ssl:
             conn = imaplib.IMAP4_SSL(host, port, timeout=30)
         else:
             conn = imaplib.IMAP4(host, port, timeout=30)
+
+        # 163 / 126 / yeah.net 要求客户端先发 IMAP ID 自报家门，否则报 Unsafe Login
+        if any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com")):
+            try:
+                imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
+                conn._simple_command(
+                    "ID",
+                    '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
+                    f'"support-email" "{user}")',
+                )
+            except Exception:  # noqa: BLE001 自报失败不阻断登录
+                pass
+
         conn.login(user, password)
         conn.select("INBOX")
         since = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
@@ -82,22 +149,22 @@ def check_mail() -> dict:
                 continue
             msg = email.message_from_bytes(msg_data[0][1])
             subject = _decode(msg.get("Subject"))
-            body = ""
-            if msg.is_multipart():
-                for part in msg.walk():
-                    if part.get_content_type() == "text/plain":
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            body += payload.decode(part.get_content_charset() or "utf-8", errors="ignore")
-            else:
-                payload = msg.get_payload(decode=True)
-                if payload:
-                    body = payload.decode(msg.get_content_charset() or "utf-8", errors="ignore")
-            scanned += 1
-            text = f"{subject}\n{body}".lower()
+            sender = _decode(msg.get("From"))
+            domain = _sender_domain(sender)
+            text = f"{subject}\n{_body_of(msg)}".lower()
+
+            # 校验 1：发件人域名白名单
+            if not _domain_ok(domain, sender_domains):
+                continue
+            # 校验 2：关键词命中
             hit = [k for k in kws if k.lower() in text]
-            if hit:
-                matched.append({"subject": subject, "keywords": hit})
+            if not hit:
+                continue
+            # 校验 3：可选暗号（配了则必须命中）
+            if trigger_token and trigger_token.lower() not in text:
+                continue
+            scanned += 1
+            matched.append({"subject": subject, "from": sender, "keywords": hit})
 
         conn.logout()
         # 更新最后检查时间
@@ -112,7 +179,7 @@ def check_mail() -> dict:
 
         if matched:
             first = matched[0]
-            reason = f"邮件命中超支关键词 {first['keywords']}：{first['subject']}"
+            reason = f"邮件命中超支告警 {first['keywords']}：{first['subject']}"
             emit("danger", reason, provider="mailwatch", data={"matched": matched[:5]})
             breaker.trip(reason, source="mail")
             return {"status": "tripped", "scanned": scanned, "matched": matched}
