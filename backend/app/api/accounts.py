@@ -48,8 +48,20 @@ def update_account(account_id: int, payload: AccountIn, db: Session = Depends(ge
     row.name = payload.name
     row.enabled = payload.enabled
     row.note = payload.note
-    if payload.credentials:
-        row.credentials = encrypt_json(payload.credentials)
+    # 凭证合并语义：前端编辑时凭证框留空表示"保持原值不变"（只提交用户改过的字段）。
+    # 若整体覆盖会让 tenancy_ocid 等未填字段丢失，导致执行任务 KeyError 'tenancy_ocid'。
+    # 因此只覆盖本次实际传入的非空字段，空串/None 一律保留原值。
+    incoming = payload.credentials or {}
+    if incoming:
+        existing = decrypt_json(row.credentials) or {}
+        merged = dict(existing)
+        for key, value in incoming.items():
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            merged[key] = value
+        row.credentials = encrypt_json(merged)
     db.commit()
     db.refresh(row)
     return row
