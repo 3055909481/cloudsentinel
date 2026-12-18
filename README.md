@@ -12,6 +12,17 @@
 
 ```bash
 docker pull ghcr.io/3055909481/cloudsentinel:latest
+# 或固定版本
+docker pull ghcr.io/3055909481/cloudsentinel:1.2.2
+```
+
+**发版流程**（只在推 tag 时触发一次镜像构建，推 main 不构建）：
+
+```bash
+git add -A && git commit -m "说明"
+git push origin main                 # 只更新代码，不触发构建
+git tag -a v1.2.3 -m "v1.2.3"
+git push origin v1.2.3               # 触发唯一一次构建，打 1.2.3 + latest 标签
 ```
 
 ## 功能
