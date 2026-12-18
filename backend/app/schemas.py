@@ -60,6 +60,8 @@ class TaskOut(ORMModel):
     wins: int
     errors: int
     last_error: str
+    cooldown_until: datetime | None = None
+    consecutive_rate_limits: int = 0
 
 
 class EventOut(ORMModel):

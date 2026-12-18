@@ -28,7 +28,14 @@ class Opportunity:
 
 @dataclass
 class AttemptResult:
-    """单次抢机尝试结果。"""
+    """单次抢机尝试结果。
+
+    kind 用于调度引擎决定退避策略：
+      - rate_limit：命中 API 限流，需长冷却（15 分钟+）
+      - fatal：认证/参数错误，需停止任务
+      - capacity：库存不足，快速跳过本轮
+      - unknown：其他失败
+    """
 
     ok: bool
     won: bool = False
@@ -36,6 +43,8 @@ class AttemptResult:
     message: str = ""
     detail: dict[str, Any] = field(default_factory=dict)
     acquisition: dict[str, Any] | None = None  # 抢到时写入 acquisitions 表
+    kind: str = "unknown"  # rate_limit / fatal / capacity / unknown
+    cooldown_sec: int = 0  # 建议冷却秒数，0 表示沿用默认间隔
 
 
 class BaseProvider(ABC):

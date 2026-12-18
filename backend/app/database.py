@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import DB_PATH
@@ -33,7 +33,28 @@ def init_db() -> None:
     from . import models  # noqa: F401  确保模型已注册
 
     Base.metadata.create_all(bind=engine)
+    _migrate_columns()
     _seed_defaults()
+
+
+def _migrate_columns() -> None:
+    """轻量迁移：为旧库补新增列（create_all 不会改已存在的表）。"""
+    wanted = {
+        "tasks": {
+            "cooldown_until": "DATETIME",
+            "consecutive_rate_limits": "INTEGER DEFAULT 0",
+        },
+    }
+    inspector = inspect(engine)
+    existing_tables = inspector.get_table_names()
+    with engine.begin() as conn:
+        for table, columns in wanted.items():
+            if table not in existing_tables:
+                continue
+            have = {c["name"] for c in inspector.get_columns(table)}
+            for col, ddl in columns.items():
+                if col not in have:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
 
 
 def _seed_defaults() -> None:

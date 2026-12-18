@@ -38,6 +38,8 @@ class Task(Base):
     wins = Column(Integer, default=0)
     errors = Column(Integer, default=0)
     last_error = Column(Text, default="")
+    cooldown_until = Column(DateTime, nullable=True)  # 限流退避截止时间
+    consecutive_rate_limits = Column(Integer, default=0)  # 连续限流次数
     created_at = Column(DateTime, default=datetime.now)
 
 

@@ -26,12 +26,18 @@
               <span class="badge info">{{ providerLabel(t.provider) }}</span>
               <div class="muted" style="font-size: 11px; margin-top: 3px">{{ specLabel(t) }}</div>
             </td>
-            <td><span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span></td>
+            <td>
+              <span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span>
+              <div v-if="t.cooldown_until && new Date(t.cooldown_until) > now" class="muted" style="font-size:11px;margin-top:3px;color:var(--warning)">
+                限流冷却至 {{ fmt(t.cooldown_until) }}
+              </div>
+            </td>
             <td class="muted">{{ t.interval_sec }}s</td>
             <td>{{ t.attempts }} / <span style="color: var(--success)">{{ t.wins }}</span></td>
             <td class="muted">{{ fmt(t.last_run) }}</td>
             <td>
               <div class="row gap" style="justify-content: flex-end">
+                <button v-if="t.cooldown_until && new Date(t.cooldown_until) > now" @click="clearCd(t)" title="确认风控已解除后使用">解除冷却</button>
                 <button @click="runNow(t.id)" title="立即执行一次">执行</button>
                 <button @click="toggle(t)">{{ t.enabled ? '暂停' : '启用' }}</button>
                 <button @click="openEdit(t)">编辑</button>
@@ -108,11 +114,13 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 
 const emit = defineEmits(['toast'])
 const tasks = ref([])
+const now = ref(new Date())
+let nowTimer
 const accounts = ref([])
 const providers = ref([])
 const showModal = ref(false)
@@ -187,9 +195,17 @@ async function toggle(t) {
 async function runNow(id) {
   try { await api.runTask(id); emit('toast', '已加入执行队列'); setTimeout(load, 1500) } catch (e) { emit('toast', e.message) }
 }
+async function clearCd(t) {
+  if (!confirm(`确认解除「${t.name}」的限流冷却？频繁限流时强行恢复可能加重风控。`)) return
+  try { await api.clearCooldown(t.id); emit('toast', '冷却已解除'); load() } catch (e) { emit('toast', e.message) }
+}
 async function remove(t) {
   if (!confirm(`确认删除任务「${t.name}」？`)) return
   try { await api.deleteTask(t.id); emit('toast', '已删除'); load() } catch (e) { emit('toast', e.message) }
 }
-onMounted(load)
+onMounted(() => {
+  load()
+  nowTimer = setInterval(() => { now.value = new Date() }, 1000)
+})
+onUnmounted(() => clearInterval(nowTimer))
 </script>

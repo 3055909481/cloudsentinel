@@ -95,3 +95,16 @@ def run_task(task_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "任务不存在")
     engine.trigger_now(task_id)
     return {"ok": True, "message": "已加入执行队列"}
+
+
+@router.post("/{task_id}/clear-cooldown")
+def clear_cooldown(task_id: int, db: Session = Depends(get_db)):
+    """人工解除限流冷却（确认风控已解除后使用）。"""
+    row = db.query(Task).filter(Task.id == task_id).first()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    row.cooldown_until = None
+    row.consecutive_rate_limits = 0
+    db.commit()
+    emit("info", f"任务「{row.name}」限流冷却已人工解除", provider=row.provider, task_id=task_id)
+    return {"ok": True}

@@ -19,26 +19,47 @@ from ..events import emit
 from ..models import Account, Task
 from .base import AttemptResult, BaseProvider, SpecOption
 
-TRANSIENT_PATTERNS = [
-    "out of host capacity",
-    "out of capacity",
-    "too many requests",
-    "internal error",
-    "bad gateway",
-    "service unavailable",
-    "temporarily unavailable",
-]
+# 错误分类关键词（参考 oracle-watch 实战策略）
+RATE_LIMIT_MARKERS = (
+    "too many requests", "toomanyrequests", "429", "rate limit",
+    "rate limit exceeded", "user-rate limit exceeded", "throttl",
+)
+CAPACITY_MARKERS = (
+    "out of host capacity", "outofhostcapacity", "out of capacity",
+    "capacity", "incorrectstate",
+)
+FATAL_MARKERS = (
+    "notauthorized", "not authorized", "not authenticated",
+    "invalidparameter", "invalid parameter", "authentication",
+)
+# 配额类错误：只针对当前规格，换更小规格可能成功（如 4+24 超租户上限）
+QUOTA_MARKERS = ("limitexceeded", "limit exceeded", "quota")
 
 
-def _is_transient(msg: str) -> bool:
+def classify_error(msg: str) -> str:
+    """把 OCI 错误归类，供调度引擎决定退避策略。
+
+    返回 rate_limit / fatal / quota / capacity / unknown
+    """
     low = (msg or "").lower()
-    return any(p in low for p in TRANSIENT_PATTERNS) or "429" in low or "502" in low
+    if any(m in low for m in FATAL_MARKERS):
+        return "fatal"
+    if any(m in low for m in RATE_LIMIT_MARKERS):
+        return "rate_limit"
+    if any(m in low for m in QUOTA_MARKERS):
+        return "quota"
+    if any(m in low for m in CAPACITY_MARKERS):
+        return "capacity"
+    return "unknown"
 
 
 class OracleProvider(BaseProvider):
     type = "oracle"
     label = "Oracle Cloud · 免费机 / PAYG"
-    default_interval = 45
+    # 300 秒是社区实测的安全下限；45 秒约 2900 次/天，两周后必撞 429
+    default_interval = 300
+    RATE_LIMIT_COOLDOWN = 900  # 命中 429 后至少冷却 15 分钟
+    MAX_JITTER = 30  # 默认抖动上限（秒）
 
     def spec_options(self) -> list[SpecOption]:
         return [
@@ -51,7 +72,9 @@ class OracleProvider(BaseProvider):
 
     def config_fields(self) -> list[dict[str, Any]]:
         return [
-            {"key": "shape", "label": "规格", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
+            {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
+             "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
+            {"key": "shape", "label": "单规格（候选为空时生效）", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
             {"key": "region", "label": "区域 (region)", "type": "text", "placeholder": "ap-tokyo-1"},
             {"key": "availability_domains", "label": "可用域（逗号分隔，留空自动探测）", "type": "text"},
             {"key": "allow_high_spec", "label": "允许高规格 3+18 / 4+24（可能计费）", "type": "switch", "default": False},
@@ -60,27 +83,71 @@ class OracleProvider(BaseProvider):
             {"key": "boot_volume_gb", "label": "引导卷 GB（≥47）", "type": "number", "default": 50},
             {"key": "display_name_prefix", "label": "实例名前缀", "type": "text", "default": "grab"},
             {"key": "protected_instance_ids", "label": "保护实例 OCID（熔断时不停，逗号分隔）", "type": "text"},
+            {"key": "jitter_sec", "label": "随机抖动上限（秒，打散机器节奏）", "type": "number", "default": 30},
+            {"key": "rest_probability", "label": "长休概率（0~1，每轮额外休 15~45 分钟）", "type": "number", "default": 0.05},
         ]
 
-    def validate(self, config: dict[str, Any]) -> tuple[bool, str]:
-        shape = config.get("shape", "")
-        if not shape:
-            return False, "请选择规格"
+    @staticmethod
+    def _candidate_shapes(config: dict[str, Any]) -> list[str]:
+        """解析候选规格列表；为空时回退到单规格（向后兼容）。"""
+        raw = config.get("candidates")
+        if isinstance(raw, str):
+            shapes = [s.strip() for s in raw.split(",") if s.strip()]
+        elif isinstance(raw, list):
+            shapes = [str(s).strip() for s in raw if str(s).strip()]
+        else:
+            shapes = []
+        if not shapes:
+            single = config.get("shape", "")
+            shapes = [single] if single else []
+        return shapes
+
+    def _validate_shape(self, shape: str, allow_high: bool) -> tuple[bool, str]:
         if shape.startswith("A1:"):
             parts = shape.split(":")
             if len(parts) != 3:
-                return False, "ARM 规格格式应为 A1:OCPU:内存"
-            ocpu, mem = int(parts[1]), int(parts[2])
-            allow = bool(config.get("allow_high_spec")) or ARM_ALLOW_HIGH_SPEC
-            if ocpu > 2 and not allow:
+                return False, f"ARM 规格格式应为 A1:OCPU:内存，实际：{shape}"
+            try:
+                ocpu, mem = int(parts[1]), int(parts[2])
+            except ValueError:
+                return False, f"ARM 规格 OCPU/内存必须为数字：{shape}"
+            if ocpu > 2 and not allow_high:
                 return False, "3+18 / 4+24 属高规格（可能计费），请先在任务配置中手动开启 allow_high_spec"
             if mem != ocpu * 6:
                 return False, "ARM 内存需为 OCPU × 6（如 2:12）"
+        return True, ""
+
+    def validate(self, config: dict[str, Any]) -> tuple[bool, str]:
+        shapes = self._candidate_shapes(config)
+        if not shapes:
+            return False, "请选择规格或填写候选规格"
+        allow_high = bool(config.get("allow_high_spec")) or ARM_ALLOW_HIGH_SPEC
+        for shape in shapes:
+            ok, err = self._validate_shape(shape, allow_high)
+            if not ok:
+                return False, err
         if not config.get("region"):
             return False, "请填写区域 region"
         return True, ""
 
     # ---------- OCI 客户端 ----------
+    def _retry_strategy(self, oci):
+        """显式配置 SDK 退避，不依赖 SDK 版本默认行为漂移。"""
+        from oci.retry import RetryStrategyBuilder
+
+        return RetryStrategyBuilder(
+            max_attempts_check=True,
+            max_attempts=5,
+            total_elapsed_time_check=True,
+            total_elapsed_time_seconds=300,
+            retry_base_sleep_time_seconds=2,
+            retry_max_wait_between_calls_seconds=60,
+            service_error_check=True,
+            service_error_retry_on_any_5xx=True,
+            service_error_retry_config={429: []},
+            backoff_type=oci.retry.BACKOFF_FULL_JITTER_EQUAL_ON_THROTTLE_VALUE,
+        ).get_retry_strategy()
+
     def _clients(self, credentials: dict[str, Any], region: str | None = None):
         import oci  # 惰性导入
 
@@ -93,7 +160,8 @@ class OracleProvider(BaseProvider):
         )
         region = region or credentials.get("region")
         cfg = {"region": region, "user": credentials["user_ocid"], "tenancy": credentials["tenancy_ocid"]}
-        compute = oci.core.ComputeClient(cfg, signer=signer)
+        retry = self._retry_strategy(oci)
+        compute = oci.core.ComputeClient(cfg, signer=signer, retry_strategy=retry)
         identity = oci.identity.IdentityClient(cfg, signer=signer)
         try:
             budget = oci.budget.BudgetClient(cfg, signer=signer)
@@ -139,7 +207,7 @@ class OracleProvider(BaseProvider):
                 return nets[0].id
         return None
 
-    def _find_image(self, credentials: dict[str, Any], task: Task, arch: str) -> str | None:
+    def _find_image(self, credentials: dict[str, Any], task: Task, arch: str, shape: str | None = None) -> str | None:
         configured = (task.config or {}).get("image_id")
         if configured:
             return configured
@@ -147,7 +215,9 @@ class OracleProvider(BaseProvider):
 
         compute, _, _, _ = self._clients(credentials, task.config.get("region"))
         compartment = self._compartment(credentials, task)
-        images = compute.list_images(compartment_id=compartment, shape=task.config.get("shape")).data
+        # 用选中规格的 shape 过滤镜像；未传时回退单规格（兼容旧调用）
+        list_shape = shape or (task.config or {}).get("shape")
+        images = compute.list_images(compartment_id=compartment, shape=list_shape).data
         candidates = [
             img for img in images
             if (img.operating_system or "").lower() == "canonical ubuntu"
@@ -165,8 +235,9 @@ class OracleProvider(BaseProvider):
         candidates.sort(key=_ver, reverse=True)
         return candidates[0].id
 
-    def _parse_shape(self, config: dict[str, Any]) -> dict[str, Any]:
-        shape = config.get("shape", "")
+    def _parse_shape(self, shape: str) -> dict[str, Any]:
+        """把规格字符串解析为 OCI shape 参数。"""
+        shape = shape or ""
         if shape.startswith("A1:"):
             _, ocpu, mem = shape.split(":")
             return {
@@ -174,8 +245,89 @@ class OracleProvider(BaseProvider):
                 "ocpu": int(ocpu),
                 "mem": int(mem),
                 "arch": "aarch64",
+                "label": shape,
             }
-        return {"shape": shape, "ocpu": None, "mem": None, "arch": "x86_64"}
+        return {
+            "shape": shape,
+            "ocpu": None,
+            "mem": None,
+            "arch": "x86_64",
+            "label": shape,
+        }
+
+    def probe_capacities(
+        self,
+        compute,
+        tenancy_ocid: str,
+        ad: str,
+        parsed_list: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        """一次 API 调用探测多个规格组合，返回 {规格label: 归一化状态}。
+
+        OCI create_compute_capacity_report 支持 shapeAvailabilities 列表，
+        一次传入所有候选规格，避免逐个规格重复调用（这是本改造的核心）。
+        """
+        try:
+            from oci.core.models import (
+                CreateComputeCapacityReportDetails,
+                CreateCapacityReportShapeAvailabilityDetails,
+                CapacityReportInstanceShapeConfig,
+            )
+
+            availabilities = []
+            labels = []
+            for parsed in parsed_list:
+                shape_cfg = None
+                if parsed["ocpu"]:
+                    shape_cfg = CapacityReportInstanceShapeConfig(
+                        ocpus=float(parsed["ocpu"]),
+                        memory_in_gbs=float(parsed["mem"]),
+                    )
+                availabilities.append(
+                    CreateCapacityReportShapeAvailabilityDetails(
+                        instance_shape=parsed["shape"],
+                        instance_shape_config=shape_cfg,
+                    )
+                )
+                labels.append(parsed["label"])
+
+            details = CreateComputeCapacityReportDetails(
+                compartment_id=tenancy_ocid,  # 必须是 root compartment
+                availability_domain=ad,
+                shape_availabilities=availabilities,
+            )
+            resp = compute.create_compute_capacity_report(
+                create_compute_capacity_report_details=details
+            )
+            results = (resp.data.shape_availabilities or [])
+            out: dict[str, str] = {}
+            for i, r in enumerate(results):
+                label = labels[i] if i < len(labels) else f"#{i}"
+                status = (r.availability_status or "UNKNOWN").upper()
+                if status == "AVAILABLE":
+                    out[label] = "AVAILABLE"
+                elif status in ("OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"):
+                    out[label] = "UNAVAILABLE"
+                else:
+                    out[label] = "UNKNOWN"
+            return out
+        except Exception as exc:  # noqa: BLE001 探测失败返回空，交给 launch 兜底
+            try:
+                emit("warning", f"批量容量探测失败，降级为直接创建：{str(exc)[:150]}", provider=self.type)
+            except Exception:  # noqa: BLE001
+                pass
+            return {}
+
+    def probe_capacity(
+        self,
+        compute,
+        tenancy_ocid: str,
+        ad: str,
+        parsed: dict[str, Any],
+    ) -> str:
+        """单规格探测（兼容旧调用）。新逻辑请用 probe_capacities 批量探测。"""
+        result = self.probe_capacities(compute, tenancy_ocid, ad, [parsed])
+        return result.get(parsed["label"], "UNKNOWN")
 
     def attempt(self, task: Task, account: Account, credentials: dict[str, Any]) -> AttemptResult:
         ok, err = self.validate(task.config)
@@ -191,25 +343,51 @@ class OracleProvider(BaseProvider):
         )
 
         cfg = task.config
-        parsed = self._parse_shape(cfg)
         region = cfg.get("region")
         compute, _, _, _ = self._clients(credentials, region)
         compartment = self._compartment(credentials, task)
 
         ads = self._list_ad_names(credentials, task)
         if not ads:
-            return AttemptResult(ok=False, message="未找到可用域")
+            return AttemptResult(ok=False, message="未找到可用域", kind="fatal")
         ad = random.choice(ads)
 
+        # 解析全部候选规格，一次批量探测覆盖所有组合（核心优化）
+        shape_keys = self._candidate_shapes(cfg)
+        parsed_list = [self._parse_shape(s) for s in shape_keys]
+        # 探测结果 {label: status}；按候选优先级选第一个 AVAILABLE
+        statuses = self.probe_capacities(compute, credentials["tenancy_ocid"], ad, parsed_list)
+
+        chosen = None
+        for parsed in parsed_list:
+            st = statuses.get(parsed["label"], "UNKNOWN")
+            if st == "AVAILABLE":
+                chosen = parsed
+                break
+        # 探测失败（空结果或全 UNKNOWN）时，降级直接尝试最高优先级规格
+        if chosen is None:
+            if statuses and all(v == "UNAVAILABLE" for v in statuses.values()):
+                return AttemptResult(
+                    ok=True,
+                    in_stock=False,
+                    message=f"{ad} 容量报告：{len(statuses)} 个候选规格均无可用主机",
+                    detail={"ad": ad, "statuses": statuses},
+                    kind="capacity",
+                )
+            chosen = parsed_list[0]
+
+        parsed = chosen
         subnet = self._find_subnet(credentials, task)
         if not subnet:
             return AttemptResult(
                 ok=False,
                 message="未找到子网，请在 OCI 创建 VCN/子网后填写 subnet_id",
+                kind="fatal",
             )
-        image = self._find_image(credentials, task, parsed["arch"])
+        # 镜像按选中规格的架构选择（候选可能混用 ARM/AMD）
+        image = self._find_image(credentials, task, parsed["arch"], parsed["shape"])
         if not image:
-            return AttemptResult(ok=False, message="未找到匹配的 Ubuntu 镜像，请手动填写 image_id")
+            return AttemptResult(ok=False, message="未找到匹配的 Ubuntu 镜像，请手动填写 image_id", kind="fatal")
 
         boot_gb = max(47, int(cfg.get("boot_volume_gb") or 50))
         shape_config = None
@@ -263,12 +441,15 @@ class OracleProvider(BaseProvider):
             )
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
-            transient = _is_transient(msg)
+            kind = classify_error(msg)
+            cooldown = self.RATE_LIMIT_COOLDOWN if kind == "rate_limit" else 0
             return AttemptResult(
-                ok=transient,
+                ok=kind in ("capacity", "unknown"),
                 in_stock=False,
                 message=msg[:300],
-                detail={"ad": ad, "transient": transient},
+                detail={"ad": ad, "kind": kind},
+                kind=kind,
+                cooldown_sec=cooldown,
             )
 
     # ---------- 预算 / 熔断 ----------

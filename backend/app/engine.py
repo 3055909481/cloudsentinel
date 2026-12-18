@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import random
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -40,6 +40,13 @@ def run_task_once(task_id: int) -> None:
             return
         if _is_tripped(db):
             return
+        # 限流退避：冷却期内跳过，不消耗 API 调用
+        if task.cooldown_until and task.cooldown_until > datetime.now():
+            return
+        if task.cooldown_until:
+            # 冷却已结束，重置
+            task.cooldown_until = None
+            db.commit()
 
         account = None
         if task.account_id:
@@ -55,9 +62,12 @@ def run_task_once(task_id: int) -> None:
 
         task.attempts += 1
         task.last_run = datetime.now()
+        kind = getattr(result, "kind", "unknown") or "unknown"
+
         if result.won:
             task.wins += 1
             task.status = "won"
+            task.consecutive_rate_limits = 0
             from .models import Acquisition
 
             acq = result.acquisition or {}
@@ -73,13 +83,48 @@ def run_task_once(task_id: int) -> None:
             # 抢到后自动停用该任务，防止重复创建
             task.enabled = False
             emit("success", f"任务「{task.name}」抢到目标，已自动停用", provider=task.provider, task_id=task.id)
+
+        elif kind == "rate_limit":
+            # 命中 429：指数退避冷却，本轮不再尝试其他配置
+            task.consecutive_rate_limits += 1
+            base = getattr(result, "cooldown_sec", 0) or 900
+            # 连续限流时冷却翻倍（15m → 30m → 60m，封顶 4 小时）
+            factor = 2 ** min(task.consecutive_rate_limits - 1, 3)
+            cooldown = min(base * factor, 4 * 3600)
+            task.cooldown_until = datetime.now() + timedelta(seconds=cooldown)
+            task.status = "idle"
+            task.last_error = f"API 限流，冷却 {cooldown // 60} 分钟"
+            emit("danger", f"任务「{task.name}」被限流（第 {task.consecutive_rate_limits} 次），冷却 {cooldown // 60} 分钟",
+                 provider=task.provider, task_id=task.id)
+
+        elif kind == "fatal":
+            # 认证/参数错误：对所有规格都一样，立即停用任务
+            task.errors += 1
+            task.status = "error"
+            task.enabled = False
+            task.last_error = result.message[:300]
+            emit("danger", f"任务「{task.name}」致命错误已停用：{result.message[:120]}",
+                 provider=task.provider, task_id=task.id)
+
+        elif kind == "quota":
+            # 配额限制：只针对当前规格，不惩罚任务，快速跳过
+            task.errors += 1
+            task.status = "idle"
+            task.last_error = f"配额限制（可换更小规格）：{result.message[:200]}"
+            emit("warning", f"任务「{task.name}」配额超限，建议换更小规格：{result.message[:100]}",
+                 provider=task.provider, task_id=task.id)
+
         elif result.in_stock:
             task.status = "idle"
+            task.consecutive_rate_limits = 0
             emit("warning", f"任务「{task.name}」检测到有货：{result.message}", provider=task.provider, task_id=task.id)
             notifier_stock(task, result)
+
         elif result.ok:
+            # capacity / unknown：正常无货，重置限流计数
             task.status = "idle"
             task.last_error = ""
+            task.consecutive_rate_limits = 0
         else:
             task.errors += 1
             task.status = "error"
@@ -177,7 +222,12 @@ def sync_jobs() -> None:
             if job_id.startswith(JOB_PREFIX) and job_id not in desired:
                 _scheduler.remove_job(job_id)
         for job_id, task in desired.items():
+            # Oracle 任务间隔下限 120 秒（社区实测安全下限），并叠加随机抖动
             interval = max(5, task.interval_sec or 60)
+            if task.provider == "oracle":
+                interval = max(120, interval)
+                jitter = min(300, int((task.config or {}).get("jitter_sec", 30) or 0))
+                interval += random.randint(0, jitter)
             if job_id in current:
                 _scheduler.reschedule_job(job_id, trigger="interval", seconds=interval)
             else:
