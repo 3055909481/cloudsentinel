@@ -53,6 +53,7 @@ export const api = {
   clearTaskRuns: (id) => request(`/api/tasks/${id}/runs`, { method: 'DELETE' }),
 
   accounts: () => request('/api/accounts'),
+  accountCredentials: (id) => request(`/api/accounts/${id}/credentials`),
   createAccount: (b) => request('/api/accounts', { method: 'POST', body: JSON.stringify(b) }),
   updateAccount: (id, b) => request(`/api/accounts/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteAccount: (id) => request(`/api/accounts/${id}`, { method: 'DELETE' }),

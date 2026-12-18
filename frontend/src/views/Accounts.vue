@@ -50,7 +50,7 @@
 
         <div class="card" style="background: var(--panel-2); padding: 14px">
           <h3 class="section-title" style="margin-bottom: 6px">凭证（加密存储）</h3>
-          <div class="hint" style="margin-bottom: 12px">留空表示保持原值不变</div>
+          <div class="hint" style="margin-bottom: 12px">已有值以 **** 脱敏显示；要修改就填入新值，保持 **** 或留空表示不变</div>
           <template v-if="form.provider === 'oracle'">
             <div class="field"><label>User OCID</label><input v-model="cred.user_ocid" /></div>
             <div class="field"><label>Tenancy OCID</label><input v-model="cred.tenancy_ocid" /></div>
@@ -90,14 +90,37 @@ const editing = ref(false)
 const editId = ref(null)
 const form = ref({ name: '', provider: 'oracle', enabled: true, note: '' })
 const cred = ref({})
+const origCred = ref({})   // 编辑时脱敏值快照：用于判断字段是否被真正改动
 
 function load() { api.accounts().then(r => accounts.value = r).catch(e => emit('toast', e.message)) }
 function providerLabel(p) { return { oracle: 'Oracle Cloud', dmit: 'DMIT', wap: 'WAP / HiNet', whmcs: '通用 WHMCS' }[p] || p }
-function openCreate() { editing.value = false; editId.value = null; form.value = { name: '', provider: 'oracle', enabled: true, note: '' }; cred.value = {}; showModal.value = true }
-function openEdit(a) { editing.value = true; editId.value = a.id; form.value = { name: a.name, provider: a.provider, enabled: a.enabled, note: a.note }; cred.value = {}; showModal.value = true }
+function openCreate() {
+  editing.value = false; editId.value = null
+  form.value = { name: '', provider: 'oracle', enabled: true, note: '' }
+  cred.value = {}; origCred.value = {}; showModal.value = true
+}
+async function openEdit(a) {
+  editing.value = true; editId.value = a.id
+  form.value = { name: a.name, provider: a.provider, enabled: a.enabled, note: a.note }
+  cred.value = {}; origCred.value = {}; showModal.value = true
+  // 回填脱敏值（****），让用户看清哪些字段已有值，而不是一片空白分不清真空/假空。
+  try {
+    const masked = await api.accountCredentials(a.id) || {}
+    cred.value = { ...masked }
+    origCred.value = { ...masked }
+  } catch (e) { emit('toast', '凭证回显失败：' + e.message) }
+}
 async function save() {
   if (!form.value.name) { emit('toast', '请填写名称'); return }
-  const payload = { ...form.value, credentials: cred.value }
+  // 只提交用户真正改动的字段：脱敏值（未改动）与空值一律不提交，
+  // 避免把 **** 掩码当成真实凭证写回，也不会误清空未动的字段。
+  const changed = {}
+  for (const [k, v] of Object.entries(cred.value)) {
+    if (v === origCred.value[k]) continue       // 未改动（仍是脱敏值）
+    if (typeof v === 'string' && !v.trim()) continue  // 留空 = 保持原值
+    changed[k] = v
+  }
+  const payload = { ...form.value, credentials: changed }
   try {
     if (editing.value) await api.updateAccount(editId.value, payload)
     else await api.createAccount(payload)
