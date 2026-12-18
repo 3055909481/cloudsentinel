@@ -2,6 +2,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import { getToken } from './api'
 import Dashboard from './views/Dashboard.vue'
 import Tasks from './views/Tasks.vue'
+import Machines from './views/Machines.vue'
 import Breaker from './views/Breaker.vue'
 import Accounts from './views/Accounts.vue'
 import Notify from './views/Notify.vue'
@@ -13,6 +14,7 @@ const routes = [
   { path: '/login', component: Login, meta: { public: true, title: '登录' } },
   { path: '/', component: Dashboard, meta: { title: '概览仪表盘', icon: 'grid' } },
   { path: '/tasks', component: Tasks, meta: { title: '抢机任务', icon: 'tasks' } },
+  { path: '/machines', component: Machines, meta: { title: '我的机器', icon: 'server' } },
   { path: '/breaker', component: Breaker, meta: { title: '预算与熔断', icon: 'shield' } },
   { path: '/accounts', component: Accounts, meta: { title: '账号与密钥', icon: 'key' } },
   { path: '/notify', component: Notify, meta: { title: '通知中心', icon: 'bell' } },

@@ -478,6 +478,24 @@ class OracleProvider(BaseProvider):
             )
 
         ssh_key = credentials.get("ssh_public_key") or cfg.get("ssh_public_key") or ""
+        ssh_key_id = None
+        if not ssh_key:
+            # 用户未提供公钥：自动生成 ed25519 密钥对，公钥注入实例，私钥加密入库，
+            # 这样抢到的机器面板可下载私钥登录（对齐参考项目 oracle-watch 行为）。
+            try:
+                from ..database import SessionLocal
+                from ..sshkey import auto_ensure_key
+
+                kdb = SessionLocal()
+                try:
+                    krow = auto_ensure_key(kdb, f"auto-{task.name}-{int(time.time())}")
+                    ssh_key = krow.public_key
+                    ssh_key_id = krow.id
+                finally:
+                    kdb.close()
+                emit("info", f"已为任务「{task.name}」自动生成 SSH 密钥对（#{ssh_key_id}），私钥加密保存", provider=self.type)
+            except Exception as exc:  # noqa: BLE001 生成失败不阻断抢机（实例仍可创建，只是无公钥）
+                emit("warning", f"SSH 密钥自动生成失败，本次不带公钥创建：{str(exc)[:150]}", provider=self.type)
         metadata = {"ssh_authorized_keys": ssh_key} if ssh_key else None
         name = f"{cfg.get('display_name_prefix') or 'grab'}-{int(time.time())}"
 
@@ -516,7 +534,8 @@ class OracleProvider(BaseProvider):
                     "shape": parsed["shape"],
                     "region": region or "",
                     "identifier": inst.id,
-                    "detail": {"display_name": name, "ad": ad, "ocpu": parsed["ocpu"], "memory": parsed["mem"]},
+                    "detail": {"display_name": name, "ad": ad, "ocpu": parsed["ocpu"],
+                               "memory": parsed["mem"], "ssh_key_id": ssh_key_id},
                 },
             )
         except Exception as exc:  # noqa: BLE001
@@ -791,3 +810,67 @@ class OracleProvider(BaseProvider):
         # 3) AMD 免费：保留不动
         result["amd_kept"] = sum(1 for i in instances if shape_of(i) == "VM.Standard.E2.1.Micro")
         return result
+
+    def list_instances(self, credentials: dict[str, Any], region: str | None = None) -> list[dict[str, Any]]:
+        """列出该账号在指定区域的实例，附带主网卡公网 IP 与规格详情。
+
+        供面板「我的机器」展示。只读取，不改动任何实例。
+        公网 IP 通过 VNIC attachment → get_vnic 获取（Instance 本身不含 IP）。
+        """
+        import oci
+
+        signer = oci.signer.Signer(
+            credentials["tenancy_ocid"],
+            credentials["user_ocid"],
+            credentials["fingerprint"],
+            "",
+            credentials.get("private_key_passphrase") or None,
+            private_key_content=credentials["private_key"],
+        )
+        region = region or credentials.get("region")
+        cfg = {
+            "region": region,
+            "user": credentials["user_ocid"],
+            "tenancy": credentials["tenancy_ocid"],
+            "fingerprint": credentials["fingerprint"],
+            "key_file": "",
+        }
+        retry = self._retry_strategy(oci)
+        compute = oci.core.ComputeClient(cfg, signer=signer, retry_strategy=retry)
+        network = oci.core.VirtualNetworkClient(cfg, signer=signer, retry_strategy=retry)
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+
+        instances = compute.list_instances(compartment_id=compartment).data
+        out: list[dict[str, Any]] = []
+        for inst in instances:
+            sc = getattr(inst, "shape_config", None)
+            public_ip = private_ip = ""
+            # 主 VNIC 的公网 IP
+            try:
+                attachments = compute.list_vnic_attachments(
+                    compartment_id=compartment, instance_id=inst.id
+                ).data
+                for att in attachments:
+                    if not getattr(att, "is_primary", False):
+                        continue
+                    vnic = network.get_vnic(vnic_id=att.vnic_id).data
+                    public_ip = getattr(vnic, "public_ip", "") or ""
+                    private_ip = getattr(vnic, "private_ip", "") or ""
+                    break
+            except Exception:  # noqa: BLE001 单台 IP 查询失败不影响整批
+                pass
+            out.append({
+                "id": inst.id,
+                "display_name": getattr(inst, "display_name", "") or "",
+                "shape": getattr(inst, "shape", "") or "",
+                "lifecycle_state": getattr(inst, "lifecycle_state", "") or "",
+                "availability_domain": getattr(inst, "availability_domain", "") or "",
+                "region": region or "",
+                "ocpu": float(getattr(sc, "ocpus", 0) or 0) if sc else 0.0,
+                "memory_gb": float(getattr(sc, "memory_in_gbs", 0) or 0) if sc else 0.0,
+                "public_ip": public_ip,
+                "private_ip": private_ip,
+                "time_created": getattr(inst, "time_created", None).isoformat()
+                if getattr(inst, "time_created", None) else "",
+            })
+        return out

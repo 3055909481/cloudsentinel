@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth, config, database, engine, events
-from .api import accounts, auth as auth_api, breaker, events as events_api, settings, tasks
+from .api import accounts, auth as auth_api, breaker, events as events_api, instances, settings, sshkeys, tasks
 from .version import __version__
 
 
@@ -42,6 +42,8 @@ app.include_router(accounts.router, dependencies=_protected)
 app.include_router(breaker.router, dependencies=_protected)
 app.include_router(events_api.router, dependencies=_protected)
 app.include_router(settings.router, dependencies=_protected)
+app.include_router(instances.router, dependencies=_protected)
+app.include_router(sshkeys.router, dependencies=_protected)
 
 
 @app.get("/api/health")

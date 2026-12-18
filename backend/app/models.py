@@ -86,6 +86,18 @@ class Acquisition(Base):
     detail = Column(JSON, default=dict)
 
 
+class SshKey(Base):
+    """SSH 密钥对：公钥明文 + 私钥密文（Fernet），用于登录抢到的机器。"""
+
+    __tablename__ = "ssh_keys"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(128), default="")
+    public_key = Column(Text, default="")       # OpenSSH 公钥，明文展示
+    private_key_enc = Column(Text, default="")  # Fernet 密文，下载时解密
+    fingerprint = Column(String(256), default="")
+    created_at = Column(DateTime, default=datetime.now)
+
+
 class BreakerState(Base):
     """全局熔断状态（单例，id=1）。"""
 
