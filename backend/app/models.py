@@ -98,6 +98,17 @@ class SshKey(Base):
     created_at = Column(DateTime, default=datetime.now)
 
 
+class SshKeyBinding(Base):
+    """密钥与实例的绑定关系：一把公钥可注入多台机器，一台机器也可用多把钥匙。"""
+
+    __tablename__ = "ssh_key_bindings"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key_id = Column(Integer, nullable=False, index=True)
+    instance_id = Column(String(128), nullable=False, index=True)  # OCI instance OCID
+    account_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+
+
 class BreakerState(Base):
     """全局熔断状态（单例，id=1）。"""
 

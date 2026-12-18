@@ -44,6 +44,31 @@ def fingerprint(public_key: str) -> str:
         return "SHA256:" + hashlib.sha256((public_key or "").encode()).hexdigest()[:43]
 
 
+def extract_public_keys(raw: str) -> list[str]:
+    """从实例 metadata.ssh_authorized_keys 里拆出每一行公钥。
+
+    OCI 的该字段可能是一行、多行（换行分隔），或带注释的用户名前缀。
+    """
+    if not raw:
+        return []
+    out = []
+    for line in str(raw).replace("\r", "\n").split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        # 每行形如 "ssh-ed25519 AAAA... comment" 或 "ssh-rsa AAAA..."
+        if line.startswith(("ssh-", "ecdsa-", "sk-")):
+            out.append(line)
+    return out
+
+
+def keys_equal(a: str, b: str) -> bool:
+    """比较两把公钥是否相同（忽略注释与空白），用指纹比对。"""
+    if not a or not b:
+        return False
+    return fingerprint(a) == fingerprint(b)
+
+
 def encrypt_private(private_pem: str) -> str:
     return encrypt(private_pem)
 

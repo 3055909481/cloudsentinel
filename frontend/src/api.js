@@ -76,9 +76,12 @@ export const api = {
   acquisitions: (limit = 50) => request(`/api/events/acquisitions?limit=${limit}`),
 
   instances: () => request('/api/instances'),
+  bandwidth: () => request('/api/instances/bandwidth'),
   sshKeys: () => request('/api/sshkeys'),
   uploadSshKey: (b) => request('/api/sshkeys', { method: 'POST', body: JSON.stringify(b) }),
   deleteSshKey: (id) => request(`/api/sshkeys/${id}`, { method: 'DELETE' }),
+  bindSshKey: (keyId, instanceId, accountId) => request(`/api/instances/bind?key_id=${keyId}&instance_id=${encodeURIComponent(instanceId)}${accountId ? '&account_id=' + accountId : ''}`, { method: 'POST' }),
+  unbindSshKey: (keyId, instanceId) => request(`/api/instances/unbind?key_id=${keyId}&instance_id=${encodeURIComponent(instanceId)}`, { method: 'POST' }),
   sshPrivateUrl: (id) => `/api/sshkeys/${id}/private`,
   sshPublicUrl: (id) => `/api/sshkeys/${id}/public`,
 

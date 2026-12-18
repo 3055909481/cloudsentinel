@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import SshKey
+from ..models import SshKey, SshKeyBinding
 from ..security import encrypt
 from ..sshkey import decrypt_private, fingerprint
 
@@ -87,6 +87,9 @@ def delete_key(key_id: int, db: Session = Depends(get_db)):
     row = db.query(SshKey).filter(SshKey.id == key_id).first()
     if not row:
         raise HTTPException(404, "密钥不存在")
+    # 清理该密钥的所有实例绑定
+    for b in db.query(SshKeyBinding).filter(SshKeyBinding.key_id == key_id).all():
+        db.delete(b)
     db.delete(row)
     db.commit()
     return {"ok": True}

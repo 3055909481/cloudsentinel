@@ -24,6 +24,31 @@
       <div class="metric"><div class="label">有公网 IP</div><div class="value">{{ ipCount }}</div></div>
     </div>
 
+    <!-- 本月流量 -->
+    <div class="card" style="margin-bottom: 18px">
+      <div class="row between wrap gap" style="margin-bottom: 10px">
+        <h3 class="section-title" style="margin:0">本月出站流量 <span class="muted" style="font-size:12px;font-weight:normal">（账号共享 10TB 免费额度）</span></h3>
+        <button @click="loadBandwidth">刷新流量</button>
+      </div>
+      <div v-if="bw && bw.quota_gb" class="row between wrap gap" style="margin-bottom: 8px">
+        <div>
+          <span style="font-size: 22px; font-weight: 600">{{ formatGb(bw.used_gb) }}</span>
+          <span class="muted"> / {{ formatGb(bw.quota_gb) }}（{{ bw.pct }}%）</span>
+        </div>
+        <div class="muted" style="font-size:12px">下次重置：{{ fmtShort(bw.reset_at) }}</div>
+      </div>
+      <div v-if="bw && bw.quota_gb" style="background: var(--bg-alt); border-radius: 6px; height: 10px; overflow: hidden">
+        <div :style="{ width: Math.min(100, bw.pct) + '%', height: '100%', background: bw.pct >= 90 ? 'var(--danger)' : (bw.pct >= 70 ? 'var(--warning)' : 'var(--success)') }"></div>
+      </div>
+      <div v-if="bw && bw.per_account && bw.per_account.length" class="muted" style="font-size:12px; margin-top: 10px">
+        <div v-for="a in bw.per_account" :key="a.account">{{ a.account }}：{{ formatGb(a.used_gb) }}</div>
+      </div>
+      <div v-if="bw && bw.errors && bw.errors.length" class="muted" style="font-size:12px; margin-top: 8px; color: var(--warning)">
+        <div v-for="(e, i) in bw.errors" :key="i">{{ e.account }}：{{ e.error }}</div>
+      </div>
+      <div v-if="!bw" class="muted" style="font-size:12px">点击「刷新流量」查询 OCI 本月用量</div>
+    </div>
+
     <div class="card">
       <table v-if="rows.length">
         <thead>
@@ -54,9 +79,12 @@
             <td>
               <div class="row gap" style="justify-content: flex-end; flex-wrap: wrap">
                 <button v-if="m.public_ip" @click="copySsh(m)" title="复制 SSH 登录命令">SSH 命令</button>
-                <button v-if="m.ssh_key && m.ssh_key.has_private" @click="downloadPriv(m.ssh_key.id)" title="下载私钥 PEM">私钥</button>
-                <button v-if="m.ssh_key" @click="downloadPub(m.ssh_key.id)" title="下载公钥">公钥</button>
-                <span v-if="!m.ssh_key" class="muted" style="font-size: 11px">无密钥</span>
+                <template v-for="k in (m.ssh_keys || [])" :key="k.id">
+                  <button v-if="k.has_private" @click="downloadPriv(k.id)" :title="'下载私钥：' + k.name">私钥</button>
+                  <button @click="downloadPub(k.id)" :title="'下载公钥：' + k.name">公钥</button>
+                </template>
+                <button v-if="m.public_ip" @click="openBind(m)" title="手动绑定密钥">绑定</button>
+                <span v-if="!m.ssh_keys || !m.ssh_keys.length" class="muted" style="font-size: 11px">无密钥</span>
               </div>
             </td>
           </tr>
@@ -72,13 +100,14 @@
         <span class="muted" style="font-size:12px">私钥加密存储，仅下载时解密</span>
       </div>
       <table v-if="keys.length">
-        <thead><tr><th>名称</th><th>指纹</th><th>公钥</th><th>私钥</th><th style="text-align:right">操作</th></tr></thead>
+        <thead><tr><th>名称</th><th>指纹</th><th>公钥</th><th>私钥</th><th>已匹配机器</th><th style="text-align:right">操作</th></tr></thead>
         <tbody>
           <tr v-for="k in keys" :key="k.id">
             <td style="font-weight:500">{{ k.name }}</td>
             <td class="muted" style="font-size:11px; font-family:monospace">{{ k.fingerprint }}</td>
             <td class="muted" style="font-size:11px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">{{ k.public_key }}</td>
             <td><span class="badge" :class="k.has_private ? 'success' : 'muted'">{{ k.has_private ? '已存' : '无' }}</span></td>
+            <td class="muted" style="font-size:11px">{{ matchedMachineCount(k) }} 台</td>
             <td>
               <div class="row gap" style="justify-content:flex-end">
                 <button v-if="k.has_private" @click="downloadPriv(k.id)">下载私钥</button>
@@ -117,6 +146,24 @@
         </div>
       </div>
     </div>
+
+    <!-- 绑定密钥到机器弹窗 -->
+    <div v-if="bindTarget" class="modal-mask" @click.self="bindTarget = null">
+      <div class="modal">
+        <h3>绑定密钥到机器</h3>
+        <div class="hint" style="margin-bottom: 12px">机器：{{ bindTarget.display_name }}（{{ bindTarget.public_ip || '无公网IP' }}）<br>导入密钥时已按公钥指纹自动匹配，这里用于 metadata 读不到时的手动补充。</div>
+        <div v-for="k in keys" :key="k.id" class="field row-inline" style="align-items:center">
+          <label class="switch" style="margin:0">
+            <input type="checkbox" :checked="isBound(bindTarget, k)" @change="toggleBind(bindTarget, k, $event.target.checked)" />
+            <span>{{ k.name }} · {{ k.fingerprint }}</span>
+          </label>
+        </div>
+        <div v-if="!keys.length" class="hint">暂无密钥，请先导入或等待抢机自动生成。</div>
+        <div class="modal-actions">
+          <button class="primary" @click="bindTarget = null">完成</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -129,6 +176,8 @@ const rows = ref([])
 const errors = ref([])
 const keys = ref([])
 const loading = ref(false)
+const bw = ref(null)
+const bindTarget = ref(null)
 
 const runningCount = computed(() => rows.value.filter(m => m.lifecycle_state === 'RUNNING').length)
 const acquiredCount = computed(() => rows.value.filter(m => m.acquired_by_panel).length)
@@ -139,6 +188,25 @@ function fmtShort(ts) {
   const d = new Date(ts)
   return isNaN(d.getTime()) ? '—' : d.toLocaleString('zh-CN', { hour12: false })
 }
+function formatGb(gb) {
+  if (gb == null) return '—'
+  return gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb.toFixed(2) + ' GB'
+}
+function matchedMachineCount(k) {
+  return rows.value.filter(m => (m.ssh_keys || []).some(x => x.id === k.id)).length
+}
+function isBound(m, k) {
+  return (m.ssh_keys || []).some(x => x.id === k.id)
+}
+async function toggleBind(m, k, checked) {
+  try {
+    if (checked) await api.bindSshKey(k.id, m.id, m.account_id)
+    else await api.unbindSshKey(k.id, m.id)
+    emit('toast', checked ? '已绑定' : '已解绑')
+    await load()
+  } catch (e) { emit('toast', e.message) }
+}
+function openBind(m) { bindTarget.value = m }
 function specLabel(m) {
   if (m.shape === 'VM.Standard.A1.Flex') return `ARM ${m.ocpu || '?'}C/${m.memory_gb || '?'}G`
   if (m.shape === 'VM.Standard.E2.1.Micro') return 'AMD E2.1.Micro'
@@ -151,10 +219,11 @@ function stateClass(s) {
   return 'danger'
 }
 function copySsh(m) {
-  const key = m.ssh_key && m.ssh_key.has_private
-    ? `ssh -i ~/.ssh/${m.ssh_key.name}.pem ${m.ssh_user}@${m.public_ip}`
+  const withPriv = (m.ssh_keys || []).find(k => k.has_private)
+  const cmd = withPriv
+    ? `ssh -i ~/.ssh/${withPriv.name}.pem ${m.ssh_user}@${m.public_ip}`
     : `ssh ${m.ssh_user}@${m.public_ip}   # 请先在密钥库导入/下载对应私钥`
-  navigator.clipboard.writeText(key).then(() => emit('toast', 'SSH 命令已复制')).catch(() => emit('toast', key))
+  navigator.clipboard.writeText(cmd).then(() => emit('toast', 'SSH 命令已复制')).catch(() => emit('toast', cmd))
 }
 
 async function load() {
@@ -166,6 +235,10 @@ async function load() {
   } catch (e) { emit('toast', e.message) }
   finally { loading.value = false }
   try { keys.value = await api.sshKeys() } catch (e) { /* ignore */ }
+}
+
+async function loadBandwidth() {
+  try { bw.value = await api.bandwidth() } catch (e) { emit('toast', e.message) }
 }
 
 // 带 token 下载（a 标签直接下载不带 Authorization，会 401）
@@ -221,5 +294,5 @@ async function removeKey(k) {
   try { await api.deleteSshKey(k.id); emit('toast', '已删除'); load() } catch (e) { emit('toast', e.message) }
 }
 
-onMounted(load)
+onMounted(() => { load(); loadBandwidth() })
 </script>

@@ -870,7 +870,98 @@ class OracleProvider(BaseProvider):
                 "memory_gb": float(getattr(sc, "memory_in_gbs", 0) or 0) if sc else 0.0,
                 "public_ip": public_ip,
                 "private_ip": private_ip,
+                # 实例创建时注入的公钥（来自 metadata），用于导入密钥时自动匹配机器
+                "authorized_keys": (getattr(inst, "metadata", None) or {}).get("ssh_authorized_keys", "") or "",
                 "time_created": getattr(inst, "time_created", None).isoformat()
                 if getattr(inst, "time_created", None) else "",
             })
         return out
+
+    def check_bandwidth(self, credentials: dict[str, Any], compartment: str) -> dict:
+        """查询本月公网出站流量（GB），用于面板展示与预警。
+
+        Oracle Always Free 每月前 10TB（10240 GB）出站流量免费，账号级共享。
+        免费额度内 computedAmount=0，必须查用量（queryType=USAGE）看 computedQuantity。
+        流量行 service=Virtual Cloud Network + skuName 含 Outbound Data Transfer。
+        同一 SKU 会因币种重复出现，按 (region,sku,数量) 去重，避免翻倍。
+        """
+        from datetime import datetime as _dt
+        from datetime import timezone as _tz
+
+        now = _dt.now(_tz.utc)
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        _, _, _, usage = self._clients(credentials)
+        if usage is None:
+            return {"used_gb": 0.0, "quota_gb": 10240.0, "pct": 0.0, "error": "Usage API 不可用"}
+
+        query = (
+            'SELECT region, "skuName", "computedQuantity", currency FROM "UsageCosts" '
+            'WHERE "usage/startTime" >= TIMESTAMP '
+            f"'{start.strftime('%Y-%m-%d %H:%M:%S')}' "
+            'AND service = \'Virtual Cloud Network\' '
+            'AND LOWER("skuName") LIKE \'%outbound data transfer%\''
+        )
+        req_kwargs = {
+            "query": query,
+            "compartment_id": compartment,
+            "billing_start": start.isoformat(),
+            "billing_end": now.isoformat(),
+            "granularity": "TOTAL",
+            "query_type": "USAGE",
+        }
+        try:
+            req = usage.create_query_details(
+                query=query, billing_start=start, billing_end=now,
+                granularity="TOTAL", compartment_id=compartment, query_type="USAGE",
+            )
+            resp = usage.request_summarized_usages(request_summarized_usages_details=req)
+        except Exception:  # noqa: BLE001
+            resp = usage.request_summarized_usages(request_summarized_usages_details=req_kwargs)
+
+        seen: set[tuple] = set()
+        total_gb = 0.0
+        by_region: dict[str, float] = {}
+        for item in resp.data.items or []:
+            for row in item.rows or []:
+                # SELECT 顺序：region, skuName, computedQuantity, currency。
+                # 按类型识别：数字=数量，3字母全大写=币种，其余字符串依次 region/skuName。
+                region = sku = cur = ""
+                qty = None
+                strs = []
+                for val in row or []:
+                    if val is None:
+                        continue
+                    if isinstance(val, (int, float)):
+                        qty = float(val)
+                    elif isinstance(val, str):
+                        s = val.strip()
+                        if len(s) == 3 and s.isalpha() and s.isupper():
+                            cur = s
+                        else:
+                            strs.append(s)
+                if strs:
+                    region = strs[0]
+                if len(strs) > 1:
+                    sku = strs[1]
+                # 去重：同一 region+sku+qty 只算一次（多币种重复行）
+                key = (region, sku, qty)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if qty is not None:
+                    total_gb += qty
+                    by_region[region] = by_region.get(region, 0.0) + qty
+
+        quota = 10240.0
+        # 下月 1 号 UTC 0 点重置
+        if start.month == 12:
+            reset = start.replace(year=start.year + 1, month=1)
+        else:
+            reset = start.replace(month=start.month + 1)
+        return {
+            "used_gb": round(total_gb, 2),
+            "quota_gb": quota,
+            "pct": round(total_gb / quota * 100, 4) if quota else 0.0,
+            "by_region": {k: round(v, 2) for k, v in by_region.items()},
+            "reset_at": reset.isoformat(),
+        }
