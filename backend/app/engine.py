@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from . import breaker, config, mailwatch
 from .database import SessionLocal
 from .events import emit
-from .models import Account, BreakerState, Task, TaskRun
+from .models import Account, BreakerState, Setting, Task, TaskRun
 from .providers import get_provider
 from .security import decrypt_json
 
@@ -254,9 +254,41 @@ def notifier_win(task: Task, provider, result, account) -> None:
 
 
 def notifier_stock(task: Task, result) -> None:
+    """补货有货通知，带任务级冷却（cooldown_sec，默认 86400 秒）。
+
+    同一任务在冷却期内重复检测到有货时只写事件、不发邮件，避免邮件轰炸。
+    「立即检查」手动触发也应尊重冷却——真要强制通知，可到任务页先清空冷却。
+    """
     from . import notifier
 
-    # 补货通知走冷却，由任务配置控制频率；此处直接发，调度间隔天然限频
+    cooldown = int((task.config or {}).get("cooldown_sec", 86400) or 0)
+    key = f"stock_notify_at:{task.id}"
+    db = SessionLocal()
+    try:
+        row = db.query(Setting).filter(Setting.key == key).first()
+        now_ts = time.time()
+        last = 0.0
+        if row and row.value:
+            val = row.value.get("value") if isinstance(row.value, dict) else row.value
+            try:
+                last = float(val)
+            except (TypeError, ValueError):
+                last = 0.0
+        remain = cooldown - (now_ts - last)
+        if cooldown > 0 and remain > 0:
+            emit("info", f"任务「{task.name}」有货通知冷却中，{int(remain)} 秒后才会再次提醒",
+                 provider=task.provider, task_id=task.id)
+            return
+        # 冷却已过，发通知并记录时间
+        dbvalue = {"value": now_ts}
+        if row is None:
+            db.add(Setting(key=key, value=dbvalue))
+        else:
+            row.value = dbvalue
+        db.commit()
+    finally:
+        db.close()
+
     notifier.notify(
         f"有货提醒：{task.name}",
         f"{result.message}\n时间：{datetime.now()}",

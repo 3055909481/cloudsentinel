@@ -184,10 +184,34 @@ class OracleProvider(BaseProvider):
             usage_cls = getattr(oci.usage_api, "UsageapiClient", None) or getattr(
                 oci.usage_api, "UsageApiClient", None
             )
-            usage = usage_cls(cfg, signer=signer) if usage_cls else None
+            # 关键：Usage/Cost API 数据只在租户 home region 提供。
+            # 用抢机区域（如 ap-seoul-1）建 Usage client 会返回
+            # 404 NotAuthorizedOrNotFound / target_service=usageapi。
+            # 优先用凭证显式配置的 home_region，否则从 identity 查询并缓存。
+            usage_cfg = dict(cfg)
+            home = credentials.get("home_region") or self._home_region(identity, credentials)
+            if home:
+                usage_cfg["region"] = home
+            usage = usage_cls(usage_cfg, signer=signer) if usage_cls else None
         except Exception:  # noqa: BLE001
             usage = None
         return compute, identity, budget, usage
+
+    _home_region_cache: dict[str, str] = {}
+
+    def _home_region(self, identity, credentials: dict[str, Any]) -> str:
+        """查询租户 home region（进程内缓存），Usage API 必须用该区域。"""
+        tenancy = credentials["tenancy_ocid"]
+        if tenancy in self._home_region_cache:
+            return self._home_region_cache[tenancy]
+        try:
+            subs = identity.list_region_subscriptions(tenancy).data
+            home = next((s.region_name for s in subs if getattr(s, "is_home_region", False)), "")
+            if home:
+                self._home_region_cache[tenancy] = home
+            return home or ""
+        except Exception:  # noqa: BLE001 查询失败就返回空，回退到凭证 region
+            return ""
 
     @staticmethod
     def _compartment(credentials: dict[str, Any], task: Task) -> str:

@@ -384,6 +384,7 @@ Allow group <组名> to read usage-report in tenancy
   - User OCID、Tenancy OCID、API Key Fingerprint、Region（如 `ap-tokyo-1`）— 来自第一步的配置预览
   - Private Key：第一步下载的 `.pem` 私钥，整段粘贴
   - Compartment OCID：可选，留空则用 Tenancy（需与 Policy 里的 compartment 对应）
+  - Home Region（可选）：查询费用/流量用。OCI 的 Cost & Usage API 数据只在租户 Home Region 提供，留空会自动识别；若预算核对报 `404 NotAuthorizedOrNotFound / target_service=usageapi`，手动填上 Home Region（如 `us-ashburn-1`）即可。可在控制台 Profile → Tenancy details 查看。
   - 保护实例 OCID：熔断时不停这些实例（防止停掉面板自身所在的机器）
 
 ### 6.2 通知中心
