@@ -15,6 +15,18 @@
         <textarea rows="4" v-model="keywords"></textarea>
 
         <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
+          <h3 class="section-title">账单币种换算（→ 美元）</h3>
+          <div class="hint" style="margin-bottom: 8px">
+            熔断阈值以美元计。OCI 账单若返回非美元币种，按此处汇率折算成美元后再与阈值比较。格式为「1 美元 = N 单位本币」。
+          </div>
+          <div v-for="cur in fxCurrencies" :key="cur" class="field row-inline">
+            <label style="width: 70px">{{ cur }}</label>
+            <input type="number" step="0.0001" v-model.number="fxRates[cur]" :disabled="cur === 'USD'" />
+          </div>
+          <div class="hint" style="margin-top:8px">USD 固定为 1。汇率是静态参考值，需按当前行情手动更新；改后下次预算核对生效。</div>
+        </div>
+
+        <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
           <h3 class="section-title">Oracle ARM 规格策略</h3>
           <div class="field row-inline">
             <label class="switch" style="margin:0">
@@ -44,7 +56,7 @@
 
       <div class="card">
         <h3 class="section-title">系统信息</h3>
-        <div class="timeline-item"><span>版本</span><span style="margin-left:auto">v1.0.0</span></div>
+        <div class="timeline-item"><span>版本</span><span style="margin-left:auto">{{ version }}</span></div>
         <div class="timeline-item"><span>部署方式</span><span style="margin-left:auto">单容器 · Docker</span></div>
         <div class="timeline-item"><span>数据库</span><span style="margin-left:auto">SQLite</span></div>
         <div class="timeline-item"><span>调度器</span><span style="margin-left:auto">APScheduler</span></div>
@@ -70,6 +82,10 @@ const emit = defineEmits(['toast'])
 const keywords = ref('')
 const armHigh = ref(false)
 const pwd = ref({ old: '', new: '' })
+const version = ref('—')
+const fxCurrencies = ['USD', 'CNY', 'EUR', 'JPY', 'GBP', 'HKD', 'TWD']
+const fxDefault = { USD: 1, CNY: 7.2, EUR: 0.92, JPY: 150, GBP: 0.79, HKD: 7.8, TWD: 32 }
+const fxRates = ref({ ...fxDefault })
 
 async function load() {
   try {
@@ -78,6 +94,12 @@ async function load() {
     keywords.value = Array.isArray(val) ? val.join(', ') : (typeof val === 'string' ? val : '')
     const ah = await api.getSetting('arm_allow_high_spec')
     armHigh.value = !!(ah?.value ?? ah)
+    const fx = await api.getSetting('fx_rates')
+    const fxv = fx?.value ?? fx
+    if (fxv && typeof fxv === 'object') fxRates.value = { ...fxDefault, ...fxv }
+    fxRates.value.USD = 1
+    const health = await api.get('/api/health')
+    version.value = health?.version ? 'v' + health.version : '—'
   } catch (e) { emit('toast', e.message) }
 }
 async function saveAll() {
@@ -85,6 +107,13 @@ async function saveAll() {
     const list = keywords.value.split(',').map(x => x.trim()).filter(Boolean)
     await api.setSetting('breaker_keywords', { value: list })
     await api.setSetting('arm_allow_high_spec', { value: armHigh.value })
+    const rates = {}
+    for (const c of fxCurrencies) {
+      const v = Number(fxRates.value[c])
+      if (v > 0) rates[c] = v
+    }
+    rates.USD = 1
+    await api.setSetting('fx_rates', { value: rates })
     emit('toast', '设置已保存')
   } catch (e) { emit('toast', e.message) }
 }

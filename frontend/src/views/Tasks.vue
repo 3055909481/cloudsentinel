@@ -42,6 +42,7 @@
                   {{ runningId === t.id ? '执行中…' : '执行' }}
                 </button>
                 <button @click="toggle(t)">{{ t.enabled ? '暂停' : '启用' }}</button>
+                <button @click="openRuns(t)">日志</button>
                 <button @click="openEdit(t)">编辑</button>
                 <button class="danger" @click="remove(t)">删除</button>
               </div>
@@ -146,6 +147,49 @@
         </div>
       </div>
     </div>
+
+    <!-- 任务执行历史弹窗 -->
+    <div v-if="runsTask" class="modal-mask" @click.self="runsTask = null">
+      <div class="modal" style="max-width: 720px">
+        <div class="row between" style="margin-bottom: 12px">
+          <h3 style="margin:0">执行历史 · {{ runsTask.name }}</h3>
+          <div class="row gap">
+            <button style="font-size:12px;padding:3px 8px" @click="clearRuns">清空</button>
+            <button style="font-size:12px;padding:3px 8px" @click="loadRuns">刷新</button>
+          </div>
+        </div>
+        <div class="hint" style="margin-bottom:10px">每次执行（自动轮询 + 手动）都记录一条，点击展开详情。共 {{ runs.length }} 条。</div>
+        <div style="max-height: 500px; overflow: auto">
+          <div v-for="r in runs" :key="r.id" class="event-row">
+            <div class="timeline-item" style="cursor:pointer" @click="toggleRun(r)">
+              <span class="time">{{ fmtRun(r.ts) }}</span>
+              <span class="badge" :class="runBadge(r)" style="padding:0 6px;height:fit-content">{{ runStatus(r) }}</span>
+              <span class="badge muted" style="padding:0 6px;height:fit-content">{{ r.trigger === 'manual' ? '手动' : '自动' }}</span>
+              <span style="flex:1">{{ r.message || '—' }}</span>
+              <span class="muted" style="font-size:11px">{{ r.elapsed_ms }}ms · {{ isRunOpen(r) ? '▾' : '▸' }}</span>
+            </div>
+            <div v-if="isRunOpen(r)" class="event-detail">
+              <div class="detail-grid">
+                <span class="detail-k">状态</span><span class="detail-v">{{ r.status }} / {{ r.kind }}</span>
+                <span class="detail-k">调用接口</span><span class="detail-v">{{ r.ran ? '是' : '否（被跳过）' }}</span>
+                <span class="detail-k">耗时</span><span class="detail-v">{{ r.elapsed_ms }} ms</span>
+              </div>
+              <div class="detail-k" style="margin-top:8px">完整消息</div>
+              <pre class="detail-pre">{{ r.message }}</pre>
+              <template v-if="r.detail && Object.keys(r.detail).length">
+                <div class="detail-k" style="margin-top:8px">详情 JSON</div>
+                <pre class="detail-pre">{{ JSON.stringify(r.detail, null, 2) }}</pre>
+              </template>
+              <button style="font-size:11px;padding:3px 8px;margin-top:8px" @click="copyRun(r)">复制详情</button>
+            </div>
+          </div>
+          <div v-if="!runs.length" class="empty">暂无执行记录</div>
+        </div>
+        <div class="modal-actions">
+          <button class="primary" @click="runsTask = null">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -165,6 +209,9 @@ const editId = ref(null)
 const form = ref({ name: '', provider: 'oracle', account_id: null, interval_sec: 60, config: {} })
 const runningId = ref(null)
 const runResult = ref(null)
+const runsTask = ref(null)
+const runs = ref([])
+const openRunsSet = ref(new Set())
 
 const currentProvider = computed(() => providers.value.find(p => p.type === form.value.provider))
 const currentFields = computed(() => currentProvider.value?.config_fields || [])
@@ -269,6 +316,45 @@ async function runNow(t) {
   } finally {
     runningId.value = null
   }
+}
+function fmtRun(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—' }
+function runStatus(r) { return RESULT_TEXT[r.status] || r.status || '未知' }
+function runBadge(r) {
+  if (r.status === 'won' || r.status === 'in_stock' || r.status === 'no_stock') return 'success'
+  if (r.status === 'error' || r.status === 'exception' || r.status === 'fatal') return 'danger'
+  if ((r.status || '').startsWith('skipped:') || r.status === 'rate_limit' || r.status === 'quota') return 'warning'
+  return 'muted'
+}
+function isRunOpen(r) { return openRunsSet.value.has(r.id) }
+function toggleRun(r) {
+  const s = new Set(openRunsSet.value)
+  if (s.has(r.id)) s.delete(r.id); else s.add(r.id)
+  openRunsSet.value = s
+}
+async function copyRun(r) {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(r, null, 2))
+    emit('toast', '详情已复制')
+  } catch (_) { emit('toast', '复制失败') }
+}
+function loadRuns() {
+  if (!runsTask.value) return
+  api.taskRuns(runsTask.value.id).then(r => runs.value = r).catch(e => emit('toast', e.message))
+}
+function openRuns(t) {
+  runsTask.value = t
+  openRunsSet.value = new Set()
+  runs.value = []
+  loadRuns()
+}
+async function clearRuns() {
+  if (!runsTask.value) return
+  if (!confirm(`确认清空「${runsTask.value.name}」的全部执行历史？`)) return
+  try {
+    const r = await api.clearTaskRuns(runsTask.value.id)
+    emit('toast', `已清空 ${r.deleted} 条`)
+    runs.value = []
+  } catch (e) { emit('toast', e.message) }
 }
 async function clearCd(t) {
   if (!confirm(`确认解除「${t.name}」的限流冷却？频繁限流时强行恢复可能加重风控。`)) return

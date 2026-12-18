@@ -49,6 +49,8 @@ export const api = {
   toggleTask: (id) => request(`/api/tasks/${id}/toggle`, { method: 'POST' }),
   runTask: (id) => request(`/api/tasks/${id}/run`, { method: 'POST' }),
   clearCooldown: (id) => request(`/api/tasks/${id}/clear-cooldown`, { method: 'POST' }),
+  taskRuns: (id, limit = 100) => request(`/api/tasks/${id}/runs?limit=${limit}`),
+  clearTaskRuns: (id) => request(`/api/tasks/${id}/runs`, { method: 'DELETE' }),
 
   accounts: () => request('/api/accounts'),
   createAccount: (b) => request('/api/accounts', { method: 'POST', body: JSON.stringify(b) }),

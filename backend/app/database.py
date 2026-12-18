@@ -65,6 +65,8 @@ def _seed_defaults() -> None:
         defaults = {
             "budget_limit": 0.70,
             "budget_currency": "USD",
+            "fx_rates": {"USD": 1.0, "CNY": 7.2, "EUR": 0.92, "JPY": 150.0,
+                         "GBP": 0.79, "HKD": 7.8, "TWD": 32.0},
             "breaker_keywords": [
                 "budget exceeded",
                 "budget alert",

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from .. import engine
 from ..database import get_db
 from ..events import emit
-from ..models import Task
+from ..models import Task, TaskRun
 from ..providers import get_provider
 from ..schemas import TaskIn, TaskOut, TaskUpdate
 
@@ -97,6 +97,29 @@ def run_task(task_id: int, db: Session = Depends(get_db)):
     # 关闭 API 侧会话，避免在 provider 执行期间长时间持有连接
     result = engine.run_task_once(task_id, force=True)
     return {"ok": True, **result}
+
+
+@router.get("/{task_id}/runs")
+def task_runs(task_id: int, limit: int = 100, db: Session = Depends(get_db)):
+    """返回单个任务的执行历史（最新在前）。"""
+    rows = (db.query(TaskRun)
+            .filter(TaskRun.task_id == task_id)
+            .order_by(TaskRun.id.desc())
+            .limit(min(limit, 500))
+            .all())
+    return [{
+        "id": r.id, "ts": r.ts.isoformat(), "trigger": r.trigger,
+        "status": r.status, "kind": r.kind, "message": r.message,
+        "detail": r.detail or {}, "elapsed_ms": r.elapsed_ms, "ran": r.ran,
+    } for r in rows]
+
+
+@router.delete("/{task_id}/runs")
+def clear_task_runs(task_id: int, db: Session = Depends(get_db)):
+    """清空单个任务的执行历史。"""
+    deleted = db.query(TaskRun).filter(TaskRun.task_id == task_id).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True, "deleted": deleted}
 
 
 @router.post("/{task_id}/clear-cooldown")

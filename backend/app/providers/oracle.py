@@ -533,21 +533,99 @@ class OracleProvider(BaseProvider):
 
     # ---------- 预算 / 熔断 ----------
     def check_budget(self, credentials: dict[str, Any], compartment: str, limit: float) -> tuple[float, bool]:
-        """返回 (本月费用, 是否超预算)。优先 Budgets API，回退 Usage API。"""
-        amount = 0.0
+        """返回 (本月费用折合美元, 是否超预算)。优先 Budgets API，回退 Usage API。
+
+        关键：熔断阈值 limit 以美元计，而 Usage API 在不同账号/账单配置下可能
+        返回非美元币种。必须先把查到的金额按 currency 换算成美元再比较，
+        否则会出现误触发（如 5 CNY 当 5 USD）或漏触发（如 0.7 CNY 当 0.7 USD）。
+        """
+        amount = 0.0  # 美元
         try:
+            from ..database import SessionLocal
+            from ..fx import get_rates, to_usd
+
+            db = SessionLocal()
+            try:
+                rates = get_rates(db)
+            finally:
+                db.close()
+
             _, _, budget_client, usage = self._clients(credentials)
             if budget_client is not None:
+                # OCI Budget.actual_spend 定义上就是美元，无需换算
                 budgets = budget_client.list_budgets(compartment_id=compartment).data
                 for b in budgets:
                     if b.actual_spend is not None:
                         amount = max(amount, float(b.actual_spend))
             if amount <= 0 and usage is not None:
-                amount = self._usage_cost(usage, compartment)
+                # Usage API 可能返回非美元，按币种分组后逐个换算成美元
+                by_currency = self._usage_cost_by_currency(usage, compartment)
+                for cur, val in by_currency.items():
+                    usd = to_usd(val, cur, rates)
+                    if cur.upper() != "USD" and val:
+                        emit("info", f"账单币种 {cur} {val:.4f} → 折合 ${usd:.4f}（汇率 1USD={rates.get(cur.upper(), 1):g}）",
+                             provider=self.type)
+                    amount += usd
         except Exception as exc:  # noqa: BLE001
             emit("warning", f"预算核对失败：{str(exc)[:200]}", provider=self.type)
             return 0.0, False
         return amount, amount >= limit
+
+    def _usage_cost_by_currency(self, usage_client, compartment: str) -> dict[str, float]:
+        """用 Usage API 查询本月至今费用，按币种分组返回 {币种: 金额}。
+
+        查询里选中 currency 字段，确保拿到的金额能与币种一一对应。
+        """
+        now = datetime.now(timezone.utc)
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        # 按币种分组，同时取金额
+        query = (
+            'SELECT currency, SUM("cost/estimatedCost") AS cost FROM "UsageCosts" '
+            f"WHERE \"usage/startTime\" >= TIMESTAMP '{start.strftime('%Y-%m-%d %H:%M:%S')}' "
+            "GROUP BY currency"
+        )
+        req_kwargs = {
+            "query": query,
+            "compartment_id": compartment,
+            "billing_start": start.isoformat(),
+            "billing_end": now.isoformat(),
+            "granularity": "TOTAL",
+        }
+        # OCI SDK 版本差异：部分版本用 create_query_details，部分直接传 dict
+        try:
+            req = usage_client.create_query_details(
+                query=query,
+                billing_start=start,
+                billing_end=now,
+                granularity="TOTAL",
+                compartment_id=compartment,
+            )
+            resp = usage_client.request_summarized_usages(request_summarized_usages_details=req)
+        except Exception:  # noqa: BLE001
+            resp = usage_client.request_summarized_usages(
+                request_summarized_usages_details=req_kwargs
+            )
+        totals: dict[str, float] = {}
+        for item in resp.data.items or []:
+            for row in item.rows or []:
+                # row 形如 [金额, 币种]（与 SELECT 字段顺序一致）
+                if not row or len(row) < 2:
+                    # 兼容旧格式：只有金额，视为 USD
+                    for val in row or []:
+                        try:
+                            totals["USD"] = totals.get("USD", 0.0) + float(val)
+                        except (TypeError, ValueError):
+                            continue
+                    continue
+                cur = str(row[1] or "USD").upper()
+                try:
+                    totals[cur] = totals.get(cur, 0.0) + float(row[0])
+                except (TypeError, ValueError):
+                    continue
+        # 完全没拿到分组结果时，回退到旧的 summation 方式（当 USD）
+        if not totals:
+            totals["USD"] = self._usage_cost(usage_client, compartment)
+        return totals
 
     @staticmethod
     def _usage_cost(usage_client, compartment: str) -> float:

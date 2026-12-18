@@ -43,6 +43,22 @@ class Task(Base):
     created_at = Column(DateTime, default=datetime.now)
 
 
+class TaskRun(Base):
+    """单个任务的执行历史（每次尝试一条，自动轮询与手动都记录）。"""
+
+    __tablename__ = "task_runs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts = Column(DateTime, default=datetime.now, index=True)
+    task_id = Column(Integer, nullable=False, index=True)
+    trigger = Column(String(16), default="auto")  # auto / manual
+    status = Column(String(32), default="skipped")  # 同 run_task_once 的 status
+    kind = Column(String(32), default="")
+    message = Column(Text, default="")
+    detail = Column(JSON, default=dict)
+    elapsed_ms = Column(Integer, default=0)
+    ran = Column(Boolean, default=False)  # 是否真正调用了 provider
+
+
 class Event(Base):
     """统一事件流。"""
 

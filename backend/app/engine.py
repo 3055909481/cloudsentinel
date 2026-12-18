@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from . import breaker, config, mailwatch
 from .database import SessionLocal
 from .events import emit
-from .models import Account, BreakerState, Task
+from .models import Account, BreakerState, Task, TaskRun
 from .providers import get_provider
 from .security import decrypt_json
 
@@ -46,6 +46,8 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
       detail    结构化详情（容量探测状态、实例 ID 等）
       task_id / attempts / wins / last_error
     """
+    import time as _time
+    _started = _time.monotonic()
     result: dict = {
         "task_id": task_id, "ran": False, "status": "skipped", "kind": "skipped",
         "message": "", "detail": {}, "attempts": 0, "wins": 0, "last_error": "",
@@ -213,6 +215,32 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
             pass
     finally:
         db.close()
+        # 执行历史落库：无论成功/失败/跳过都记一条，供任务页查看历史
+        try:
+            elapsed = int((_time.monotonic() - _started) * 1000)
+            detail = result.get("detail") or {}
+            try:
+                import json
+                detail = json.loads(json.dumps(detail, default=str))
+            except Exception:  # noqa: BLE001
+                detail = {"raw": str(detail)[:1000]}
+            rec_db = SessionLocal()
+            try:
+                rec_db.add(TaskRun(
+                    task_id=task_id,
+                    trigger="manual" if force else "auto",
+                    status=result.get("status", "skipped"),
+                    kind=result.get("kind", ""),
+                    message=str(result.get("message") or "")[:1000],
+                    detail=detail,
+                    elapsed_ms=elapsed,
+                    ran=bool(result.get("ran")),
+                ))
+                rec_db.commit()
+            finally:
+                rec_db.close()
+        except Exception:  # noqa: BLE001 历史写入失败不能影响抢机主流程
+            pass
     return result
 
 
