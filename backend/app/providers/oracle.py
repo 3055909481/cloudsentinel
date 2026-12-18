@@ -845,18 +845,26 @@ class OracleProvider(BaseProvider):
         for inst in instances:
             sc = getattr(inst, "shape_config", None)
             public_ip = private_ip = ""
-            # 主 VNIC 的公网 IP
+            # 公网 IP 在 Vnic 对象上（is_primary 也是 Vnic 的属性，VnicAttachment 没有），
+            # 必须遍历 attachment → get_vnic 后判断。优先主 VNIC，兜底取第一个有公网 IP 的。
             try:
                 attachments = compute.list_vnic_attachments(
                     compartment_id=compartment, instance_id=inst.id
                 ).data
+                fallback = None
                 for att in attachments:
-                    if not getattr(att, "is_primary", False):
+                    if not getattr(att, "vnic_id", None):
                         continue
                     vnic = network.get_vnic(vnic_id=att.vnic_id).data
-                    public_ip = getattr(vnic, "public_ip", "") or ""
-                    private_ip = getattr(vnic, "private_ip", "") or ""
-                    break
+                    ip = getattr(vnic, "public_ip", "") or ""
+                    priv = getattr(vnic, "private_ip", "") or ""
+                    if getattr(vnic, "is_primary", False):
+                        public_ip, private_ip = ip, priv
+                        break
+                    if fallback is None and (ip or priv):
+                        fallback = (ip, priv)
+                if not public_ip and not private_ip and fallback:
+                    public_ip, private_ip = fallback
             except Exception:  # noqa: BLE001 单台 IP 查询失败不影响整批
                 pass
             out.append({
