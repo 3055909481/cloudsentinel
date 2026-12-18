@@ -1,0 +1,97 @@
+"""任务管理 API。"""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from .. import engine
+from ..database import get_db
+from ..events import emit
+from ..models import Task
+from ..providers import get_provider
+from ..schemas import TaskIn, TaskOut, TaskUpdate
+
+router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+
+@router.get("", response_model=list[TaskOut])
+def list_tasks(db: Session = Depends(get_db)):
+    return db.query(Task).order_by(Task.id).all()
+
+
+@router.post("", response_model=TaskOut)
+def create_task(payload: TaskIn, db: Session = Depends(get_db)):
+    provider = get_provider(payload.provider)
+    ok, err = provider.validate(payload.config)
+    if not ok:
+        raise HTTPException(400, err)
+    row = Task(
+        name=payload.name,
+        provider=payload.provider,
+        account_id=payload.account_id,
+        enabled=payload.enabled,
+        config=payload.config,
+        interval_sec=payload.interval_sec or provider.default_interval,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    engine.sync_jobs()
+    emit("info", f"创建任务「{row.name}」", provider=row.provider, task_id=row.id)
+    return row
+
+
+@router.put("/{task_id}", response_model=TaskOut)
+def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db)):
+    row = db.query(Task).filter(Task.id == task_id).first()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    data = payload.model_dump(exclude_unset=True)
+    if "config" in data and data["config"] is not None:
+        ok, err = get_provider(row.provider).validate(data["config"])
+        if not ok:
+            raise HTTPException(400, err)
+    for k, v in data.items():
+        setattr(row, k, v)
+    db.commit()
+    db.refresh(row)
+    engine.sync_jobs()
+    return row
+
+
+@router.delete("/{task_id}")
+def delete_task(task_id: int, db: Session = Depends(get_db)):
+    row = db.query(Task).filter(Task.id == task_id).first()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    db.delete(row)
+    db.commit()
+    engine.sync_jobs()
+    return {"ok": True}
+
+
+@router.post("/{task_id}/toggle", response_model=TaskOut)
+def toggle_task(task_id: int, db: Session = Depends(get_db)):
+    row = db.query(Task).filter(Task.id == task_id).first()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    row.enabled = not row.enabled
+    if row.enabled:
+        row.status = "idle"
+        row.last_error = ""
+    else:
+        row.status = "paused"
+    db.commit()
+    db.refresh(row)
+    engine.sync_jobs()
+    emit("info", f"任务「{row.name}」{'已启用' if row.enabled else '已暂停'}", provider=row.provider, task_id=row.id)
+    return row
+
+
+@router.post("/{task_id}/run")
+def run_task(task_id: int, db: Session = Depends(get_db)):
+    row = db.query(Task).filter(Task.id == task_id).first()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    engine.trigger_now(task_id)
+    return {"ok": True, "message": "已加入执行队列"}

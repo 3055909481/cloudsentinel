@@ -1,0 +1,11 @@
+.git
+.github
+.gitignore
+.env
+data/
+**/__pycache__/
+*.pyc
+*.db
+frontend/node_modules/
+frontend/dist/
+*.md

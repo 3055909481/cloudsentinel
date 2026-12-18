@@ -1,0 +1,115 @@
+<template>
+  <div>
+    <div class="row between" style="margin-bottom: 20px">
+      <div>
+        <h1 class="page-title">预算与熔断</h1>
+        <p class="page-desc">预算 API + 邮箱双触发 · 超支立即停止所有机器</p>
+      </div>
+      <span class="badge" :class="b.tripped ? 'danger' : 'success'" style="font-size: 13px; padding: 6px 14px">
+        <span class="dot" :class="b.tripped ? 'danger' : 'success'"></span>
+        {{ b.tripped ? '熔断中' : '正常' }}
+      </span>
+    </div>
+
+    <div class="grid metrics" style="margin-bottom: 18px">
+      <div class="metric">
+        <div class="label">本月费用</div>
+        <div class="value">${{ (b.monthly_cost || 0).toFixed(2) }}</div>
+      </div>
+      <div class="metric">
+        <div class="label">预算阈值</div>
+        <div class="value">${{ (b.budget_limit || 0).toFixed(2) }}</div>
+      </div>
+      <div class="metric">
+        <div class="label">预算检查</div>
+        <div class="value" style="font-size: 15px; margin-top: 10px">{{ fmt(b.last_budget_check) }}</div>
+      </div>
+      <div class="metric">
+        <div class="label">邮箱检查</div>
+        <div class="value" style="font-size: 15px; margin-top: 10px">{{ fmt(b.last_mail_check) }}</div>
+      </div>
+    </div>
+
+    <div v-if="b.tripped" class="card" style="border-color: var(--danger); margin-bottom: 18px">
+      <div class="row between wrap gap">
+        <div>
+          <h3 class="section-title" style="color: var(--danger); margin: 0 0 6px">熔断已触发</h3>
+          <div>原因：{{ b.reason }}</div>
+          <div class="muted" style="font-size: 12px">触发时间：{{ fmtFull(b.tripped_at) }}</div>
+        </div>
+        <button class="success" @click="doReset">人工解除熔断</button>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <h3 class="section-title">熔断参数</h3>
+        <div class="field row-inline">
+          <label class="switch" style="margin: 0">
+            <input type="checkbox" v-model="cfg.armed" />
+            <span>熔断布防（关闭后收到信号不会触发）</span>
+          </label>
+        </div>
+        <div class="field row-inline">
+          <label class="switch" style="margin: 0">
+            <input type="checkbox" v-model="cfg.dry_run" />
+            <span>DRY_RUN 演练模式（只发通知，不真实停机）</span>
+          </label>
+        </div>
+        <div class="field">
+          <label>预算阈值（USD，建议 0.01~0.70）</label>
+          <input type="number" step="0.01" v-model.number="cfg.budget_limit" />
+          <div class="hint">Oracle 2026 年 6 月已把 ARM 免费额度减半到 2+12，PAYG 上更高规格可能计费，建议设置较低阈值</div>
+        </div>
+        <button class="primary" @click="saveConfig">保存参数</button>
+
+        <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
+          <h3 class="section-title">手动操作</h3>
+          <div class="row gap wrap">
+            <button class="danger" @click="doTrip">立即触发熔断</button>
+            <button @click="doReset">解除熔断</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="section-title">熔断机制</h3>
+        <div class="timeline-item"><span class="badge info" style="padding:0 6px">A</span><span><b>预算 API</b><br><span class="muted">每 10 分钟查询 OCI 本月费用，超阈值即触发</span></span></div>
+        <div class="timeline-item"><span class="badge info" style="padding:0 6px">B</span><span><b>邮箱 IMAP</b><br><span class="muted">每 60 秒扫描超支关键词邮件，命中即触发</span></span></div>
+        <div class="timeline-item"><span class="badge warning" style="padding:0 6px">1</span><span><b>停止所有实例</b><br><span class="muted">只停不删，保留数据；保护名单除外</span></span></div>
+        <div class="timeline-item"><span class="badge warning" style="padding:0 6px">2</span><span><b>暂停全部任务</b><br><span class="muted">含 DMIT / WAP 补货监控</span></span></div>
+        <div class="timeline-item"><span class="badge warning" style="padding:0 6px">3</span><span><b>邮件告警</b><br><span class="muted">推送熔断详情到配置邮箱</span></span></div>
+        <div class="hint" style="margin-top: 12px">熔断后需人工解除，且任务保持暂停状态，需逐个确认后重新启用，防止邮件延迟误恢复。</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted } from 'vue'
+import { api } from '../api'
+
+const emit = defineEmits(['toast'])
+const b = ref({})
+const cfg = ref({ armed: true, dry_run: false, budget_limit: 0.7 })
+function fmt(ts) { return ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '从未' }
+function fmtFull(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—' }
+function load() {
+  api.breaker().then(r => {
+    b.value = r
+    cfg.value = { armed: r.armed, dry_run: r.dry_run, budget_limit: r.budget_limit }
+  }).catch(e => emit('toast', e.message))
+}
+async function saveConfig() {
+  try { await api.updateBreaker(cfg.value); emit('toast', '参数已保存'); load() } catch (e) { emit('toast', e.message) }
+}
+async function doTrip() {
+  if (!confirm('确认立即触发熔断？将停止所有实例并暂停全部任务。')) return
+  try { await api.trip('手动触发', 'manual'); emit('toast', '熔断已触发'); window.dispatchEvent(new Event('breaker-changed')); load() } catch (e) { emit('toast', e.message) }
+}
+async function doReset() {
+  if (!confirm('确认人工解除熔断？解除后任务仍处于暂停状态。')) return
+  try { await api.resetBreaker(); emit('toast', '已解除'); window.dispatchEvent(new Event('breaker-changed')); load() } catch (e) { emit('toast', e.message) }
+}
+onMounted(load)
+</script>

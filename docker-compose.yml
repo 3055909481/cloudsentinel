@@ -1,0 +1,28 @@
+services:
+  grabber:
+    build: .
+    image: cloudsentinel:latest
+    container_name: cloudsentinel
+    restart: unless-stopped
+    ports:
+      - "8899:8899"
+    volumes:
+      - ./data:/app/data
+    environment:
+      # 必需：修改为你自己的密钥，用于加密存储的账号凭证
+      PANEL_SECRET_KEY: "${PANEL_SECRET_KEY:?请在 .env 中设置 PANEL_SECRET_KEY}"
+      # 面板登录密码：留空时自动生成并写入 data/panel_password.txt
+      PANEL_PASSWORD: "${PANEL_PASSWORD:-}"
+      # 调度间隔（秒）
+      GRAB_INTERVAL: "${GRAB_INTERVAL:-60}"
+      BUDGET_CHECK_INTERVAL: "${BUDGET_CHECK_INTERVAL:-600}"
+      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-60}"
+      # Oracle ARM 高规格全局开关（默认关闭）
+      ARM_ALLOW_HIGH_SPEC: "${ARM_ALLOW_HIGH_SPEC:-false}"
+      # 演练模式（默认关闭）
+      DRY_RUN: "${DRY_RUN:-false}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
