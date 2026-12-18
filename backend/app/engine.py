@@ -31,22 +31,62 @@ def _is_tripped(db: Session) -> bool:
     return bool(state and state.tripped)
 
 
-def run_task_once(task_id: int, force: bool = False) -> None:
-    """执行一次抢机任务（供调度器与手动触发共用）。
+def run_task_once(task_id: int, force: bool = False) -> dict:
+    """执行一次抢机任务（供调度器与手动触发共用），返回结构化结果。
 
     force=True 时忽略 enabled/paused，用于面板「执行」按钮手动触发；
     熔断与限流冷却仍然尊重，避免手动操作绕过安全机制。
+
+    返回 dict 字段：
+      ran       是否真正调用了 provider.attempt
+      status    won / in_stock / no_stock / rate_limit / fatal / quota /
+                error / skipped:missing|disabled|breaker|cooldown
+      kind      AttemptResult.kind（跳过时为对应 skip 类型）
+      message   面向用户的中文结果说明
+      detail    结构化详情（容量探测状态、实例 ID 等）
+      task_id / attempts / wins / last_error
     """
+    result: dict = {
+        "task_id": task_id, "ran": False, "status": "skipped", "kind": "skipped",
+        "message": "", "detail": {}, "attempts": 0, "wins": 0, "last_error": "",
+    }
     db = SessionLocal()
+    task = None
+
+    def _skip(status: str, message: str, *, level: str = "info", kind: str = "skipped", detail=None) -> dict:
+        """统一处理跳过分支：写结果；手动触发时额外留痕事件。"""
+        result.update(status=status, kind=kind, message=message, detail=detail or {})
+        result["attempts"] = task.attempts if task else 0
+        result["wins"] = task.wins if task else 0
+        result["last_error"] = task.last_error if task else ""
+        # 自动调度跳过不刷屏；手动执行必须给出可见结果
+        if force and task:
+            emit(level, f"任务「{task.name}」未执行：{message}", provider=task.provider,
+                 task_id=task_id, data={"status": status, "kind": kind, "detail": detail or {}})
+        return result
+
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
-        if not task or (not force and (not task.enabled or task.status == "paused")):
-            return
+        if not task:
+            result.update(status="skipped:missing", kind="missing", message="任务不存在或已被删除")
+            if force:
+                emit("warning", f"任务 #{task_id} 不存在或已被删除", task_id=task_id)
+            return result
+        if not force and (not task.enabled or task.status == "paused"):
+            return _skip("skipped:disabled", "任务已停用/暂停。点「启用」后重试，或直接点「执行」强制运行一次")
         if _is_tripped(db):
-            return
+            state = db.query(BreakerState).first()
+            reason = (state.reason if state else "") or "全局熔断已触发"
+            return _skip("skipped:breaker", f"全局熔断中：{reason[:160]}", level="warning", kind="breaker")
         # 限流退避：冷却期内跳过，不消耗 API 调用
         if task.cooldown_until and task.cooldown_until > datetime.now():
-            return
+            remain = max(0, int((task.cooldown_until - datetime.now()).total_seconds()))
+            return _skip(
+                "skipped:cooldown",
+                f"限流冷却中，剩余 {remain // 60} 分 {remain % 60} 秒",
+                level="warning", kind="cooldown",
+                detail={"cooldown_until": task.cooldown_until.isoformat(), "remain_sec": remain},
+            )
         if task.cooldown_until:
             # 冷却已结束，重置
             task.cooldown_until = None
@@ -62,19 +102,23 @@ def run_task_once(task_id: int, force: bool = False) -> None:
         task.last_run = datetime.now()
         db.commit()
 
-        result = provider.attempt(task, account, creds)
+        attempt = provider.attempt(task, account, creds)
 
         task.attempts += 1
         task.last_run = datetime.now()
-        kind = getattr(result, "kind", "unknown") or "unknown"
+        kind = getattr(attempt, "kind", "unknown") or "unknown"
+        result.update(
+            ran=True, kind=kind, message=attempt.message, detail=attempt.detail or {},
+            attempts=task.attempts, wins=task.wins,
+        )
 
-        if result.won:
+        if attempt.won:
             task.wins += 1
             task.status = "won"
             task.consecutive_rate_limits = 0
             from .models import Acquisition
 
-            acq = result.acquisition or {}
+            acq = attempt.acquisition or {}
             db.add(Acquisition(
                 task_id=task.id,
                 provider=task.provider,
@@ -83,21 +127,26 @@ def run_task_once(task_id: int, force: bool = False) -> None:
                 identifier=acq.get("identifier", ""),
                 detail=acq.get("detail", {}),
             ))
-            notifier_win(task, provider, result, account)
+            notifier_win(task, provider, attempt, account)
             # 抢到后自动停用该任务，防止重复创建
             task.enabled = False
+            result["status"] = "won"
+            result["wins"] = task.wins
+            result["detail"] = {**result["detail"], **(acq.get("detail") or {}), "shape": acq.get("shape", "")}
             emit("success", f"任务「{task.name}」抢到目标，已自动停用", provider=task.provider, task_id=task.id)
 
         elif kind == "rate_limit":
             # 命中 429：指数退避冷却，本轮不再尝试其他配置
             task.consecutive_rate_limits += 1
-            base = getattr(result, "cooldown_sec", 0) or 900
+            base = getattr(attempt, "cooldown_sec", 0) or 900
             # 连续限流时冷却翻倍（15m → 30m → 60m，封顶 4 小时）
             factor = 2 ** min(task.consecutive_rate_limits - 1, 3)
             cooldown = min(base * factor, 4 * 3600)
             task.cooldown_until = datetime.now() + timedelta(seconds=cooldown)
             task.status = "idle"
             task.last_error = f"API 限流，冷却 {cooldown // 60} 分钟"
+            result.update(status="rate_limit", message=task.last_error,
+                          detail={**result["detail"], "cooldown_until": task.cooldown_until.isoformat(), "cooldown_sec": cooldown})
             emit("danger", f"任务「{task.name}」被限流（第 {task.consecutive_rate_limits} 次），冷却 {cooldown // 60} 分钟",
                  provider=task.provider, task_id=task.id)
 
@@ -106,48 +155,60 @@ def run_task_once(task_id: int, force: bool = False) -> None:
             task.errors += 1
             task.status = "error"
             task.enabled = False
-            task.last_error = result.message[:300]
-            emit("danger", f"任务「{task.name}」致命错误已停用：{result.message[:120]}",
+            task.last_error = attempt.message[:300]
+            result.update(status="fatal", message=task.last_error)
+            emit("danger", f"任务「{task.name}」致命错误已停用：{attempt.message[:120]}",
                  provider=task.provider, task_id=task.id)
 
         elif kind == "quota":
             # 配额限制：只针对当前规格，不惩罚任务，快速跳过
             task.errors += 1
             task.status = "idle"
-            task.last_error = f"配额限制（可换更小规格）：{result.message[:200]}"
-            emit("warning", f"任务「{task.name}」配额超限，建议换更小规格：{result.message[:100]}",
+            task.last_error = f"配额限制（可换更小规格）：{attempt.message[:200]}"
+            result.update(status="quota", message=task.last_error)
+            emit("warning", f"任务「{task.name}」配额超限，建议换更小规格：{attempt.message[:100]}",
                  provider=task.provider, task_id=task.id)
 
-        elif result.in_stock:
+        elif attempt.in_stock:
             task.status = "idle"
             task.consecutive_rate_limits = 0
-            emit("warning", f"任务「{task.name}」检测到有货：{result.message}", provider=task.provider, task_id=task.id)
-            notifier_stock(task, result)
+            result.update(status="in_stock")
+            emit("warning", f"任务「{task.name}」检测到有货：{attempt.message}", provider=task.provider, task_id=task.id)
+            notifier_stock(task, attempt)
 
-        elif result.ok:
+        elif attempt.ok:
             # capacity / unknown：正常无货，重置限流计数
             task.status = "idle"
             task.last_error = ""
             task.consecutive_rate_limits = 0
+            result.update(status="no_stock", message=attempt.message or "当前无可用容量")
         else:
             task.errors += 1
             task.status = "error"
-            task.last_error = result.message[:300]
-            emit("warning", f"任务「{task.name}」失败：{result.message[:120]}", provider=task.provider, task_id=task.id)
+            task.last_error = attempt.message[:300]
+            result.update(status="error", message=task.last_error)
+            emit("warning", f"任务「{task.name}」失败：{attempt.message[:120]}", provider=task.provider, task_id=task.id)
 
+        result["last_error"] = task.last_error
         db.commit()
     except Exception as exc:  # noqa: BLE001
-        emit("danger", f"任务 {task_id} 执行异常：{str(exc)[:200]}", task_id=task_id)
+        msg = f"任务 {task_id} 执行异常：{str(exc)[:200]}"
+        result.update(ran=True, status="error", kind="exception", message=msg)
+        emit("danger", msg, task_id=task_id)
         try:
             task = db.query(Task).filter(Task.id == task_id).first()
             if task:
                 task.status = "error"
                 task.last_error = str(exc)[:300]
+                result["last_error"] = task.last_error
+                result["attempts"] = task.attempts
+                result["wins"] = task.wins
                 db.commit()
         except Exception:  # noqa: BLE001
             pass
     finally:
         db.close()
+    return result
 
 
 def notifier_win(task: Task, provider, result, account) -> None:

@@ -38,7 +38,9 @@
             <td>
               <div class="row gap" style="justify-content: flex-end">
                 <button v-if="t.cooldown_until && new Date(t.cooldown_until) > now" @click="clearCd(t)" title="确认风控已解除后使用">解除冷却</button>
-                <button @click="runNow(t.id)" title="立即执行一次">执行</button>
+                <button class="primary" :disabled="runningId === t.id" @click="runNow(t)" title="立即执行一次并显示结果">
+                  {{ runningId === t.id ? '执行中…' : '执行' }}
+                </button>
                 <button @click="toggle(t)">{{ t.enabled ? '暂停' : '启用' }}</button>
                 <button @click="openEdit(t)">编辑</button>
                 <button class="danger" @click="remove(t)">删除</button>
@@ -110,6 +112,40 @@
         </div>
       </div>
     </div>
+
+    <!-- 手动执行结果弹窗 -->
+    <div v-if="runResult" class="modal-mask" @click.self="runResult = null">
+      <div class="modal">
+        <div class="row between" style="margin-bottom: 14px">
+          <h3 style="margin:0">执行结果 · {{ runResult.task_name || ('任务 #' + runResult.task_id) }}</h3>
+          <span class="badge" :class="resultBadge(runResult)">{{ resultStatusText(runResult) }}</span>
+        </div>
+
+        <div class="detail-grid">
+          <span class="detail-k">是否执行</span><span class="detail-v">{{ runResult.ran ? '已实际调用接口' : '未执行（被跳过）' }}</span>
+          <span class="detail-k">结果类型</span><span class="detail-v">{{ runResult.kind || '—' }}</span>
+          <span class="detail-k">尝试次数</span><span class="detail-v">{{ runResult.attempts }} 次 · 抢到 {{ runResult.wins }} 次</span>
+          <span class="detail-k">执行耗时</span><span class="detail-v">{{ runResult.elapsed_ms != null ? runResult.elapsed_ms + ' ms' : '—' }}</span>
+        </div>
+
+        <div class="detail-k" style="margin-top: 14px">结果说明</div>
+        <pre class="detail-pre">{{ runResult.message || '（无返回说明）' }}</pre>
+
+        <div v-if="runResult.status && runResult.status.startsWith('skipped:')" class="hint" style="margin-top: 10px">
+          本次被安全机制跳过，未调用任何云厂商接口。需要继续时：熔断请到「预算熔断」页解除，冷却请点列表中的「解除冷却」，停用请点「启用」。
+        </div>
+
+        <template v-if="runResult.detail && Object.keys(runResult.detail).length">
+          <div class="detail-k" style="margin-top: 14px">结构化详情</div>
+          <pre class="detail-pre">{{ JSON.stringify(runResult.detail, null, 2) }}</pre>
+        </template>
+
+        <div class="modal-actions">
+          <button @click="copyResult">复制结果</button>
+          <button class="primary" @click="runResult = null">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -127,6 +163,8 @@ const showModal = ref(false)
 const editing = ref(false)
 const editId = ref(null)
 const form = ref({ name: '', provider: 'oracle', account_id: null, interval_sec: 60, config: {} })
+const runningId = ref(null)
+const runResult = ref(null)
 
 const currentProvider = computed(() => providers.value.find(p => p.type === form.value.provider))
 const currentFields = computed(() => currentProvider.value?.config_fields || [])
@@ -192,8 +230,45 @@ async function save() {
 async function toggle(t) {
   try { await api.toggleTask(t.id); load() } catch (e) { emit('toast', e.message) }
 }
-async function runNow(id) {
-  try { await api.runTask(id); emit('toast', '已加入执行队列'); setTimeout(load, 1500) } catch (e) { emit('toast', e.message) }
+const RESULT_TEXT = {
+  won: '抢到实例', in_stock: '检测到有货', no_stock: '无货（正常）',
+  rate_limit: 'API 限流', fatal: '致命错误', quota: '配额限制',
+  error: '执行异常', exception: '执行异常',
+  'skipped:missing': '任务不存在', 'skipped:disabled': '已停用未执行',
+  'skipped:breaker': '熔断中未执行', 'skipped:cooldown': '冷却中未执行',
+  skipped: '未执行',
+}
+function resultStatusText(r) { return RESULT_TEXT[r.status] || r.status || '未知' }
+function resultBadge(r) {
+  if (r.status === 'won' || r.status === 'in_stock' || r.status === 'no_stock') return 'success'
+  if (r.status === 'error' || r.status === 'exception' || r.status === 'fatal') return 'danger'
+  if ((r.status || '').startsWith('skipped:') || r.status === 'rate_limit' || r.status === 'quota') return 'warning'
+  return 'muted'
+}
+async function copyResult() {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(runResult.value, null, 2))
+    emit('toast', '结果已复制')
+  } catch (_) { emit('toast', '复制失败，请手动选择文本') }
+}
+async function runNow(t) {
+  if (runningId.value != null) return
+  runningId.value = t.id
+  runResult.value = null
+  const started = Date.now()
+  try {
+    const r = await api.runTask(t.id)
+    runResult.value = { ...(r || {}), task_name: t.name, elapsed_ms: Date.now() - started }
+    load()
+  } catch (e) {
+    runResult.value = {
+      task_id: t.id, task_name: t.name, ran: false, status: 'error', kind: 'request_failed',
+      message: '请求失败：' + e.message, detail: {}, elapsed_ms: Date.now() - started,
+      attempts: t.attempts, wins: t.wins,
+    }
+  } finally {
+    runningId.value = null
+  }
 }
 async function clearCd(t) {
   if (!confirm(`确认解除「${t.name}」的限流冷却？频繁限流时强行恢复可能加重风控。`)) return

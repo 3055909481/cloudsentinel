@@ -90,11 +90,13 @@ def toggle_task(task_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{task_id}/run")
 def run_task(task_id: int, db: Session = Depends(get_db)):
+    """手动执行：同步跑完一次并返回结构化结果，让面板能直接展示结果与原因。"""
     row = db.query(Task).filter(Task.id == task_id).first()
     if not row:
         raise HTTPException(404, "任务不存在")
-    engine.trigger_now(task_id)
-    return {"ok": True, "message": "已加入执行队列"}
+    # 关闭 API 侧会话，避免在 provider 执行期间长时间持有连接
+    result = engine.run_task_once(task_id, force=True)
+    return {"ok": True, **result}
 
 
 @router.post("/{task_id}/clear-cooldown")
