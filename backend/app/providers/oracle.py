@@ -997,3 +997,98 @@ class OracleProvider(BaseProvider):
             "by_region": {k: round(v, 2) for k, v in by_region.items()},
             "reset_at": reset.isoformat(),
         }
+
+    def cut_network(self, credentials: dict[str, Any], instance_ids: list[str] | None = None) -> dict:
+        """断网止血：删除实例主网卡的临时公网 IP（实例保持 RUNNING，IP 会变）。
+
+        返回 {"cut": [...], "saved": [...], "errors": [...]}。saved 里保存了
+        vnic_id / private_ip_id，供 restore_network() 重新分配公网 IP。
+        """
+        import oci
+
+        signer = oci.signer.Signer(
+            credentials["tenancy_ocid"], credentials["user_ocid"], credentials["fingerprint"], "",
+            credentials.get("private_key_passphrase") or None,
+            private_key_content=credentials["private_key"],
+        )
+        region = credentials.get("region")
+        cfg = {"region": region, "user": credentials["user_ocid"],
+               "tenancy": credentials["tenancy_ocid"], "fingerprint": credentials["fingerprint"], "key_file": ""}
+        compute = oci.core.ComputeClient(cfg, signer=signer)
+        network = oci.core.VirtualNetworkClient(cfg, signer=signer)
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+
+        instances = compute.list_instances(compartment_id=compartment).data
+        # Vnic 对象没有 public_ip_id/private_ip_id 属性，需从 PublicIp 列表按 IP 匹配
+        public_ips = network.list_public_ips(
+            scope=oci.core.models.PublicIp.SCOPE_INTERNET,
+            compartment_id=compartment,
+        ).data if hasattr(oci.core.models.PublicIp, "SCOPE_INTERNET") else []
+        # 兼容常量缺失：直接按 scope 字符串查
+        if not public_ips:
+            public_ips = network.list_public_ips(scope="INTERNET", compartment_id=compartment).data
+        ip_by_addr = {getattr(p, "ip_address", ""): p for p in public_ips}
+
+        result: dict = {"cut": [], "saved": [], "errors": []}
+        for inst in instances:
+            if getattr(inst, "lifecycle_state", "") != "RUNNING":
+                continue
+            if instance_ids and inst.id not in instance_ids:
+                continue
+            try:
+                atts = compute.list_vnic_attachments(compartment_id=compartment, instance_id=inst.id).data
+                for att in atts:
+                    vnic = network.get_vnic(vnic_id=att.vnic_id).data
+                    pub_addr = getattr(vnic, "public_ip", "")
+                    if not pub_addr:
+                        continue
+                    pip = ip_by_addr.get(pub_addr)
+                    # 记录恢复所需信息（private_ip_id 用于重新分配公网 IP）
+                    saved_item = {
+                        "instance_id": inst.id, "vnic_id": att.vnic_id,
+                        "private_ip_id": getattr(pip, "private_ip_id", "") if pip else "",
+                        "old_public_ip": pub_addr,
+                    }
+                    if pip and getattr(pip, "id", None):
+                        network.delete_public_ip(public_ip_id=pip.id)
+                        result["cut"].append(inst.id)
+                        result["saved"].append(saved_item)
+                        emit("warning", f"流量断网：已移除 {inst.display_name} 的公网 IP {pub_addr}", provider=self.type)
+                    else:
+                        result["errors"].append({"instance_id": inst.id, "error": f"未找到公网 IP {pub_addr} 的 PublicIp 记录，跳过断网"})
+                    break
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append({"instance_id": inst.id, "error": str(exc)[:200]})
+        return result
+
+    def restore_network(self, credentials: dict[str, Any], saved: list[dict]) -> dict:
+        """恢复网络：按 saved 里的 private_ip_id 重新分配临时公网 IP。"""
+        import oci
+
+        signer = oci.signer.Signer(
+            credentials["tenancy_ocid"], credentials["user_ocid"], credentials["fingerprint"], "",
+            credentials.get("private_key_passphrase") or None,
+            private_key_content=credentials["private_key"],
+        )
+        region = credentials.get("region")
+        cfg = {"region": region, "user": credentials["user_ocid"],
+               "tenancy": credentials["tenancy_ocid"], "fingerprint": credentials["fingerprint"], "key_file": ""}
+        network = oci.core.VirtualNetworkClient(cfg, signer=signer)
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        result: dict = {"restored": [], "errors": []}
+        for item in saved:
+            pip_id = item.get("private_ip_id")
+            if not pip_id:
+                continue
+            try:
+                details = oci.core.models.CreatePublicIpDetails(
+                    compartment_id=compartment,
+                    lifetime=oci.core.models.CreatePublicIpDetails.LIFETIME_EPHEMERAL,
+                    private_ip_id=pip_id,
+                )
+                resp = network.create_public_ip(create_public_ip_details=details)
+                result["restored"].append({"instance_id": item.get("instance_id"), "public_ip": resp.data.ip_address})
+                emit("success", f"流量恢复：{item.get('instance_id')} 新公网 IP {resp.data.ip_address}", provider=self.type)
+            except Exception as exc:  # noqa: BLE001
+                result["errors"].append({"instance_id": item.get("instance_id"), "error": str(exc)[:200]})
+        return result

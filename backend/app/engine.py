@@ -24,6 +24,21 @@ _scheduler: BackgroundScheduler | None = None
 JOB_PREFIX = "grab:"
 BUDGET_JOB = "system:budget"
 MAIL_JOB = "system:mail"
+CLOUD_JOB = "system:cloud"
+
+
+def _setting_int(db: Session, key: str, default: int) -> int:
+    """读取整数设置项，兼容 {"value": ...} 页面格式。"""
+    row = db.query(Setting).filter(Setting.key == key).first()
+    if not row or row.value is None:
+        return default
+    val = row.value
+    if isinstance(val, dict) and "value" in val:
+        val = val.get("value")
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _is_tripped(db: Session) -> bool:
@@ -140,10 +155,11 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
         elif kind == "rate_limit":
             # 命中 429：指数退避冷却，本轮不再尝试其他配置
             task.consecutive_rate_limits += 1
-            base = getattr(attempt, "cooldown_sec", 0) or 900
-            # 连续限流时冷却翻倍（15m → 30m → 60m，封顶 4 小时）
+            base = getattr(attempt, "cooldown_sec", 0) or _setting_int(db, "rate_limit_base_sec", 900)
+            cap = _setting_int(db, "rate_limit_max_sec", 14400)
+            # 连续限流时冷却翻倍（默认 15m → 30m → 60m → 封顶 4h），base/cap 可配
             factor = 2 ** min(task.consecutive_rate_limits - 1, 3)
-            cooldown = min(base * factor, 4 * 3600)
+            cooldown = min(base * factor, cap)
             task.cooldown_until = datetime.now() + timedelta(seconds=cooldown)
             task.status = "idle"
             task.last_error = f"API 限流，冷却 {cooldown // 60} 分钟"
@@ -372,6 +388,49 @@ def check_mail_job() -> None:
     mailwatch.check_mail()
 
 
+def reschedule_cloud_job() -> None:
+    """按面板配置重排云状态缓存刷新周期（保存间隔时调用）。"""
+    if _scheduler is None:
+        return
+    from . import cloudstate
+
+    db = SessionLocal()
+    try:
+        interval = cloudstate.get_interval(db)
+    finally:
+        db.close()
+    try:
+        _scheduler.reschedule_job(
+            CLOUD_JOB, "interval", seconds=interval,
+            next_run_time=datetime.now() + timedelta(seconds=interval),
+        )
+        emit("info", f"云状态刷新周期已更新为 {interval} 秒", provider="system")
+    except Exception as exc:  # noqa: BLE001
+        emit("warning", f"云状态刷新周期更新失败：{str(exc)[:120]}", provider="system")
+
+
+def refresh_cloud_job() -> None:
+    """后台刷新实例 + 流量缓存（每小时，由 CLOUD_JOB 调度）。"""
+    from . import cloudstate
+
+    # 自检周期对齐（面板改了但 reschedule 未触发时兜底）
+    if _scheduler is not None:
+        job = _scheduler.get_job(CLOUD_JOB)
+        if job is not None:
+            db = SessionLocal()
+            try:
+                want = cloudstate.get_interval(db)
+            finally:
+                db.close()
+            try:
+                cur = int(job.trigger.interval.total_seconds())
+            except Exception:  # noqa: BLE001
+                cur = -1
+            if cur != want:
+                reschedule_cloud_job()
+    cloudstate.refresh_cache()
+
+
 def sync_jobs() -> None:
     """根据数据库中任务配置，增删调度器 job。"""
     if _scheduler is None:
@@ -423,6 +482,18 @@ def start() -> None:
     _scheduler.add_job(
         check_mail_job, "interval", seconds=mailwatch.get_mail_interval(), id=MAIL_JOB,
         next_run_time=datetime.now() + timedelta(seconds=90),
+    )
+    # 云状态缓存（实例+流量）：启动 30 秒后首刷一次，之后每小时（可配）
+    from . import cloudstate
+
+    _cdb = SessionLocal()
+    try:
+        cloud_interval = cloudstate.get_interval(_cdb)
+    finally:
+        _cdb.close()
+    _scheduler.add_job(
+        refresh_cloud_job, "interval", seconds=cloud_interval, id=CLOUD_JOB,
+        next_run_time=datetime.now() + timedelta(seconds=30),
     )
     sync_jobs()
     _scheduler.start()

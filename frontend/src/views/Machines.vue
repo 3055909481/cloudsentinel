@@ -6,8 +6,22 @@
         <p class="page-desc">云上实例一览 · 公网 IP / 规格 / SSH 登录 · 抢到的机器自动生成密钥可下载</p>
       </div>
       <div class="row gap">
-        <button @click="load">刷新</button>
+        <button @click="refreshAll" :disabled="refreshing">{{ refreshing ? '刷新中…' : '刷新' }}</button>
         <button class="primary" @click="showKeyModal = true">+ 导入密钥</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 16px; padding: 10px 14px">
+      <div class="row between wrap gap" style="align-items: center">
+        <div class="muted" style="font-size: 12px">
+          后台每 {{ Math.round(cache.interval_sec / 60) }} 分钟自动刷新一次 ·
+          实例：{{ fmtShort(cache.instances_refreshed_at) }} · 流量：{{ fmtShort(cache.bandwidth_refreshed_at) }}
+        </div>
+        <div class="row gap" style="align-items: center">
+          <label class="muted" style="font-size: 12px">刷新间隔（分钟）</label>
+          <input type="number" min="1" max="1440" v-model.number="intervalMin" style="width: 80px" />
+          <button @click="saveInterval" :disabled="savingInterval">{{ savingInterval ? '保存中…' : '应用' }}</button>
+        </div>
       </div>
     </div>
 
@@ -28,7 +42,7 @@
     <div class="card" style="margin-bottom: 18px">
       <div class="row between wrap gap" style="margin-bottom: 10px">
         <h3 class="section-title" style="margin:0">本月出站流量 <span class="muted" style="font-size:12px;font-weight:normal">（账号共享 10TB 免费额度）</span></h3>
-        <button @click="loadBandwidth">刷新流量</button>
+        <button @click="loadBandwidth(true)">刷新流量</button>
       </div>
       <div v-if="bw && bw.quota_gb" class="row between wrap gap" style="margin-bottom: 8px">
         <div>
@@ -38,10 +52,36 @@
         <div class="muted" style="font-size:12px">下次重置：{{ fmtShort(bw.reset_at) }}</div>
       </div>
       <div v-if="bw && bw.quota_gb" style="background: var(--bg-alt); border-radius: 6px; height: 10px; overflow: hidden">
-        <div :style="{ width: Math.min(100, bw.pct) + '%', height: '100%', background: bw.pct >= 90 ? 'var(--danger)' : (bw.pct >= 70 ? 'var(--warning)' : 'var(--success)') }"></div>
+        <div :style="{ width: Math.min(100, bw.pct) + '%', height: '100%', background: barColor }"></div>
       </div>
       <div v-if="bw && bw.per_account && bw.per_account.length" class="muted" style="font-size:12px; margin-top: 10px">
         <div v-for="a in bw.per_account" :key="a.account">{{ a.account }}：{{ formatGb(a.used_gb) }}</div>
+      </div>
+
+      <!-- 阶梯策略 -->
+      <div style="border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px">
+        <div class="row between wrap gap" style="margin-bottom: 8px">
+          <h4 style="margin:0; font-size: 13px">阶梯策略（达到门限自动执行，档位上升才触发）</h4>
+          <div class="row gap">
+            <button @click="restoreNetwork">恢复网络</button>
+            <button class="primary" @click="savePolicy" :disabled="savingPolicy">{{ savingPolicy ? '保存中…' : '保存策略' }}</button>
+          </div>
+        </div>
+        <div v-for="(lv, i) in policyLevels" :key="i" class="field row-inline" style="align-items:center">
+          <label style="margin:0; white-space:nowrap">达到</label>
+          <input type="number" min="1" max="99" v-model.number="lv.pct" style="width: 70px" />
+          <label style="margin:0">%</label>
+          <select v-model="lv.action" style="width: 160px">
+            <option value="notify">发邮件通知</option>
+            <option value="cut_network">断网（保住机器，IP 会变）</option>
+            <option value="stop">停机（兜底）</option>
+          </select>
+          <button @click="policyLevels.splice(i, 1)" title="删除此档">✕</button>
+        </div>
+        <button @click="policyLevels.push({ pct: 95, action: 'notify' })" style="margin-top:6px">+ 添加一档</button>
+        <div class="hint" style="margin-top:8px">
+          「断网」删除实例公网 IP（机器保持运行，恢复后通常是新 IP）；每月 1 号自动恢复，也可点「恢复网络」手动恢复。DRY_RUN 演练模式下只记录不执行。
+        </div>
       </div>
       <div v-if="bw && bw.errors && bw.errors.length" class="muted" style="font-size:12px; margin-top: 8px; color: var(--warning)">
         <div v-for="(e, i) in bw.errors" :key="i">{{ e.account }}：{{ e.error }}</div>
@@ -178,6 +218,12 @@ const keys = ref([])
 const loading = ref(false)
 const bw = ref(null)
 const bindTarget = ref(null)
+const cache = ref({ interval_sec: 3600 })
+const intervalMin = ref(60)
+const refreshing = ref(false)
+const savingInterval = ref(false)
+const policyLevels = ref([])
+const savingPolicy = ref(false)
 
 const runningCount = computed(() => rows.value.filter(m => m.lifecycle_state === 'RUNNING').length)
 const acquiredCount = computed(() => rows.value.filter(m => m.acquired_by_panel).length)
@@ -192,6 +238,38 @@ function formatGb(gb) {
   if (gb == null) return '—'
   return gb >= 1024 ? (gb / 1024).toFixed(2) + ' TB' : gb.toFixed(2) + ' GB'
 }
+// 进度条颜色按已配置的最低档阈值判断（避免写死）
+const barColor = computed(() => {
+  const pct = bw.value?.pct || 0
+  const cuts = policyLevels.value.filter(l => l.action === 'cut_network' || l.action === 'stop').map(l => l.pct)
+  const warns = policyLevels.value.map(l => l.pct)
+  const cutMin = cuts.length ? Math.min(...cuts) : 90
+  const warnMin = warns.length ? Math.min(...warns) : 70
+  return pct >= cutMin ? 'var(--danger)' : (pct >= warnMin ? 'var(--warning)' : 'var(--success)')
+})
+async function loadPolicy() {
+  try {
+    const p = await api.bandwidthPolicy()
+    policyLevels.value = (p.levels || []).map(l => ({ pct: l.pct, action: l.action }))
+  } catch (e) { /* 用默认 */ }
+}
+async function savePolicy() {
+  savingPolicy.value = true
+  try {
+    await api.saveBandwidthPolicy(policyLevels.value)
+    emit('toast', '阶梯策略已保存')
+    await loadPolicy()
+  } catch (e) { emit('toast', e.message) }
+  finally { savingPolicy.value = false }
+}
+async function restoreNetwork() {
+  if (!confirm('确认恢复网络？将为之前因流量断网而解绑的机器重新分配公网 IP（IP 通常会变）。')) return
+  try {
+    const r = await api.bandwidthRestore()
+    emit('toast', r.restored ? `已恢复 ${r.restored} 台` : (r.skipped ? '无需恢复（' + r.skipped + '）' : '恢复完成'))
+    await refreshAll()
+  } catch (e) { emit('toast', e.message) }
+}
 function matchedMachineCount(k) {
   return rows.value.filter(m => (m.ssh_keys || []).some(x => x.id === k.id)).length
 }
@@ -203,6 +281,8 @@ async function toggleBind(m, k, checked) {
     if (checked) await api.bindSshKey(k.id, m.id, m.account_id)
     else await api.unbindSshKey(k.id, m.id)
     emit('toast', checked ? '已绑定' : '已解绑')
+    // 绑定变化影响实例的密钥关联，强制刷新实例缓存
+    await api.instances(true)
     await load()
   } catch (e) { emit('toast', e.message) }
 }
@@ -227,6 +307,7 @@ function copySsh(m) {
 }
 
 async function load() {
+  // 只读缓存，不触发 OCI 查询
   loading.value = true
   try {
     const r = await api.instances()
@@ -237,8 +318,42 @@ async function load() {
   try { keys.value = await api.sshKeys() } catch (e) { /* ignore */ }
 }
 
-async function loadBandwidth() {
-  try { bw.value = await api.bandwidth() } catch (e) { emit('toast', e.message) }
+async function loadBandwidth(force = false) {
+  try { bw.value = await api.bandwidth(force) } catch (e) { emit('toast', e.message) }
+}
+
+async function loadCache() {
+  try {
+    const c = await api.cacheStatus()
+    cache.value = c
+    intervalMin.value = Math.round((c.interval_sec || 3600) / 60)
+  } catch (e) { /* ignore */ }
+}
+
+// 手动刷新：强制实时拉取并更新缓存
+async function refreshAll() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await api.instances(true)
+    await load()
+    await loadBandwidth(true)
+    await loadCache()
+    emit('toast', '已刷新实例与流量')
+  } catch (e) { emit('toast', e.message) }
+  finally { refreshing.value = false }
+}
+
+async function saveInterval() {
+  const sec = Math.round(Number(intervalMin.value) * 60)
+  if (!Number.isFinite(sec) || sec < 60 || sec > 86400) { emit('toast', '间隔需在 1~1440 分钟'); return }
+  savingInterval.value = true
+  try {
+    await api.setCacheInterval(sec)
+    emit('toast', `后台刷新间隔已设为 ${intervalMin.value} 分钟`)
+    await loadCache()
+  } catch (e) { emit('toast', e.message) }
+  finally { savingInterval.value = false }
 }
 
 // 带 token 下载（a 标签直接下载不带 Authorization，会 401）
@@ -285,14 +400,20 @@ async function saveKey() {
     emit('toast', '密钥已导入')
     showKeyModal.value = false
     keyForm.value = { name: '', public_key: '', private_key: '' }
+    await api.instances(true)  // 刷新指纹匹配关联
     load()
   } catch (e) { emit('toast', e.message) }
   finally { savingKey.value = false }
 }
 async function removeKey(k) {
   if (!confirm(`确认删除密钥「${k.name}」？此操作不可恢复。`)) return
-  try { await api.deleteSshKey(k.id); emit('toast', '已删除'); load() } catch (e) { emit('toast', e.message) }
+  try {
+    await api.deleteSshKey(k.id)
+    emit('toast', '已删除')
+    await api.instances(true)
+    load()
+  } catch (e) { emit('toast', e.message) }
 }
 
-onMounted(() => { load(); loadBandwidth() })
+onMounted(() => { load(); loadBandwidth(); loadCache(); loadPolicy() })
 </script>

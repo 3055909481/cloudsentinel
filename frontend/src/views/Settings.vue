@@ -38,6 +38,29 @@
         </div>
 
         <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
+          <h3 class="section-title">运行周期与阈值</h3>
+          <div class="field row-inline">
+            <label>云状态刷新间隔（分钟）</label>
+            <input type="number" min="1" max="1440" v-model.number="timing.cloudCacheMin" style="width:110px" />
+            <div class="hint">实例列表与流量在后台按此周期刷新，面板只读缓存（不进页面实时查询）。</div>
+          </div>
+          <div class="field row-inline">
+            <label>预算停机冷却（分钟）</label>
+            <input type="number" min="1" max="1440" v-model.number="timing.budgetCooldownMin" style="width:110px" />
+            <div class="hint">预算超支区分停机后，这段时间内不重复停机。</div>
+          </div>
+          <div class="field row-inline">
+            <label>限流退避基础（分钟）</label>
+            <input type="number" min="1" max="1440" v-model.number="timing.rateBaseMin" style="width:110px" />
+          </div>
+          <div class="field row-inline">
+            <label>限流退避上限（分钟）</label>
+            <input type="number" min="1" max="10080" v-model.number="timing.rateMaxMin" style="width:110px" />
+            <div class="hint">命中 OCI 429 后，冷却按基础值逐轮翻倍，不超过上限。</div>
+          </div>
+        </div>
+
+        <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
           <h3 class="section-title">修改登录密码</h3>
           <div class="field"><label>原密码</label><input type="password" v-model="pwd.old" /></div>
           <div class="field"><label>新密码（至少 6 位）</label><input type="password" v-model="pwd.new" /></div>
@@ -86,6 +109,17 @@ const version = ref('—')
 const fxCurrencies = ['USD', 'CNY', 'EUR', 'JPY', 'GBP', 'HKD', 'TWD']
 const fxDefault = { USD: 1, CNY: 7.2, EUR: 0.92, JPY: 150, GBP: 0.79, HKD: 7.8, TWD: 32 }
 const fxRates = ref({ ...fxDefault })
+const timing = ref({ cloudCacheMin: 60, budgetCooldownMin: 60, rateBaseMin: 15, rateMaxMin: 240 })
+// 从设置项读取数值（兼容 {"value":...} 与标量），单位秒 → 分钟
+async function getNumMin(key, fallback) {
+  try {
+    const r = await api.getSetting(key)
+    let v = r?.value ?? r
+    if (v && typeof v === 'object') v = v.value
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? Math.round(n / 60) : fallback
+  } catch (e) { return fallback }
+}
 
 async function load() {
   try {
@@ -98,6 +132,10 @@ async function load() {
     const fxv = fx?.value ?? fx
     if (fxv && typeof fxv === 'object') fxRates.value = { ...fxDefault, ...fxv }
     fxRates.value.USD = 1
+    timing.value.cloudCacheMin = await getNumMin('cloud_cache_interval', 60)
+    timing.value.budgetCooldownMin = await getNumMin('budget_action_cooldown', 60)
+    timing.value.rateBaseMin = await getNumMin('rate_limit_base_sec', 15)
+    timing.value.rateMaxMin = await getNumMin('rate_limit_max_sec', 240)
     const health = await api.get('/api/health')
     version.value = health?.version ? 'v' + health.version : '—'
   } catch (e) { emit('toast', e.message) }
@@ -114,6 +152,12 @@ async function saveAll() {
     }
     rates.USD = 1
     await api.setSetting('fx_rates', { value: rates })
+    // 运行周期与阈值（分钟 → 秒）；流量阶梯在「我的机器」页单独配置
+    await api.setSetting('budget_action_cooldown', { value: Math.round(Number(timing.value.budgetCooldownMin) * 60) })
+    await api.setSetting('rate_limit_base_sec', { value: Math.round(Number(timing.value.rateBaseMin) * 60) })
+    await api.setSetting('rate_limit_max_sec', { value: Math.round(Number(timing.value.rateMaxMin) * 60) })
+    // 云状态刷新间隔改动后重排调度
+    try { await api.setCacheInterval(Math.round(Number(timing.value.cloudCacheMin) * 60)) } catch (e) { /* 非致命 */ }
     emit('toast', '设置已保存')
   } catch (e) { emit('toast', e.message) }
 }

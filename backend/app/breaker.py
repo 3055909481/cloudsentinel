@@ -119,6 +119,26 @@ def _setting_bool(key: str, default: bool) -> bool:
         db.close()
 
 
+def _setting_number(key: str, default: int) -> int:
+    """读取数值设置项，兼容 {"value": ...} 页面格式与字符串。"""
+    from .models import Setting
+
+    db = SessionLocal()
+    try:
+        row = db.query(Setting).filter(Setting.key == key).first()
+        if row is None or row.value is None:
+            return default
+        val = row.value
+        if isinstance(val, dict) and "value" in val:
+            val = val.get("value")
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+    finally:
+        db.close()
+
+
 def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int, dict]) -> dict:
     """预算超支的区分处理（方案 B），不触发全局熔断锁死。
 
@@ -133,8 +153,8 @@ def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int
     dry_run = _setting_bool("dry_run", False)
     summary: dict = {"stop_paid": stop_paid, "dry_run": dry_run, "accounts": []}
 
-    # 冷却：区分处理后 60 分钟内不重复停机（避免每 10 分钟对同一批机器反复操作）
-    cooldown = 3600
+    # 冷却：区分处理后一段时间内不重复停机（可配，默认 3600 秒）
+    cooldown = _setting_number("budget_action_cooldown", 3600)
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == "budget_action_at").first()
@@ -193,6 +213,25 @@ def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int
         "如需恢复或调整策略，请登录控制台。",
     )
     return summary
+
+
+def stop_all_accounts() -> int:
+    """停止所有 Provider 账号下运行中的实例（不动任务/熔断状态）。供流量阶梯调用。"""
+    db = SessionLocal()
+    try:
+        from .security import decrypt_json
+
+        total = 0
+        for acc in db.query(Account).filter(Account.enabled.is_(True)).all():
+            try:
+                provider = get_provider(acc.provider)
+                creds = decrypt_json(acc.credentials)
+                total += provider.stop_all(acc, creds)
+            except Exception as exc:  # noqa: BLE001
+                emit("danger", f"流量阶梯停机失败 {acc.name}：{str(exc)[:200]}", provider="breaker")
+        return total
+    finally:
+        db.close()
 
 
 def reset(db: Session | None = None) -> bool:

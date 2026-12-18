@@ -86,6 +86,22 @@ def _seed_defaults() -> None:
             "mail_check_interval": 300,
             # 预算告警区分处理：付费机器产生费用时是否自动停机（方案 B 开关）
             "stop_paid_on_budget": True,
+            # 云状态（实例列表+流量）后台刷新间隔（秒）
+            "cloud_cache_interval": 3600,
+            # 流量预警阈值（百分比，逗号分隔，兼容旧配置）
+            "bandwidth_warn_levels": [70, 85, 90, 95],
+            # 流量阶梯策略（门限 + 操作）
+            "bandwidth_policy": {"levels": [
+                {"pct": 70, "action": "notify"},
+                {"pct": 85, "action": "notify"},
+                {"pct": 90, "action": "cut_network"},
+                {"pct": 95, "action": "stop"},
+            ]},
+            # 预算区分停机冷却（秒，避免每轮重复停机）
+            "budget_action_cooldown": 3600,
+            # Oracle 限流退避：基础秒数 + 封顶秒数
+            "rate_limit_base_sec": 900,
+            "rate_limit_max_sec": 14400,
         }
         for key, val in defaults.items():
             if db.query(Setting).filter(Setting.key == key).first() is None:
