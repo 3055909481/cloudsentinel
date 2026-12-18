@@ -83,7 +83,10 @@ class WHMCSProvider(BaseProvider):
 
         user_data_dir = credentials.get("browser_profile") or ""
         with sync_playwright() as p:
-            ctx_args: dict[str, Any] = {"headless": True}
+            # headless 是 browser.launch() 的参数，不是 new_context() 的；
+            # new_context() 只接受 proxy 等上下文参数，传 headless 会报
+            # "unexpected keyword argument 'headless'"（Playwright 版本差异）。
+            ctx_args: dict[str, Any] = {}
             if proxy:
                 ctx_args["proxy"] = {"server": proxy}
             browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
