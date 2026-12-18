@@ -40,7 +40,10 @@
             {{ mailHealthy ? '正常' : (mail.last_status === 'never' ? '从未运行' : '异常') }}
           </span>
         </div>
-        <button :disabled="checking" @click="doCheckMail">{{ checking ? '检查中…' : '立即检查' }}</button>
+        <div class="row gap">
+          <button :disabled="checking" @click="doCheckMail">{{ checking ? '检查中…' : '立即检查' }}</button>
+          <button :disabled="diagnosing" @click="doDiagnoseMail">{{ diagnosing ? '诊断中…' : '诊断连接' }}</button>
+        </div>
       </div>
       <div class="detail-grid">
         <span class="detail-k">上次成功</span><span class="detail-v">{{ fmtFull(mail.last_success) }}</span>
@@ -60,7 +63,19 @@
         <button @click="saveMailInterval" :disabled="savingInterval">{{ savingInterval ? '保存中…' : '应用周期' }}</button>
       </div>
       <div class="hint" style="margin-top: 8px">
-        163 / QQ 对登录频率敏感，周期建议 ≥ 300 秒；失败会指数退避，成功后自动清零。「立即检查」可跳过退避手动验证一次。
+        163 / QQ 对登录频率敏感，周期建议 ≥ 300 秒；失败会指数退避，成功后自动清零。「立即检查」可跳过退避手动验证一次；「诊断连接」分阶段定位失败点。
+      </div>
+      <div v-if="diagnosis" class="card" style="background: var(--panel-2); padding: 12px; margin-top: 12px">
+        <div class="row between" style="margin-bottom: 8px">
+          <b>邮箱连接诊断</b>
+          <span class="badge" :class="diagnosis.ok ? 'success' : 'danger'">{{ diagnosis.ok ? '全部通过' : '存在失败' }}</span>
+        </div>
+        <div class="hint" style="margin-bottom: 8px">{{ diagnosis.host }}:{{ diagnosis.port }} · SSL {{ diagnosis.use_ssl }} · {{ diagnosis.user }}</div>
+        <div v-for="(s, i) in diagnosis.steps" :key="i" style="margin-bottom: 6px; font-size: 13px">
+          <span class="badge" :class="s.ok ? 'success' : 'danger'" style="padding: 0 6px; margin-right: 8px">{{ s.ok ? '✓' : '✗' }}</span>
+          <b>{{ s.step }}</b> <span class="muted">{{ s.detail }}</span>
+        </div>
+        <div v-if="diagnosis.suggestion" class="hint" style="margin-top: 10px; color: var(--warning)">{{ diagnosis.suggestion }}</div>
       </div>
     </div>
 
@@ -143,6 +158,8 @@ const mailHealthy = ref(false)
 const checking = ref(false)
 const mailInterval = ref(300)
 const savingInterval = ref(false)
+const diagnosing = ref(false)
+const diagnosis = ref(null)
 function fmt(ts) { return ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '从未' }
 function fmtFull(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—' }
 function loadMailStatus() {
@@ -176,6 +193,15 @@ async function doCheckMail() {
     else emit('toast', `检查完成：扫描 ${r.scanned ?? 0} 封`)
   } catch (e) { emit('toast', e.message) }
   finally { checking.value = false; loadMailStatus(); load() }
+}
+async function doDiagnoseMail() {
+  if (diagnosing.value) return
+  diagnosing.value = true
+  diagnosis.value = null
+  try {
+    diagnosis.value = await api.diagnoseMail()
+  } catch (e) { emit('toast', '诊断失败：' + e.message) }
+  finally { diagnosing.value = false }
 }
 function load() {
   api.breaker().then(async r => {

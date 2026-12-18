@@ -54,6 +54,7 @@ export const api = {
 
   accounts: () => request('/api/accounts'),
   accountCredentials: (id) => request(`/api/accounts/${id}/credentials`),
+  diagnoseBudget: (id) => request(`/api/accounts/${id}/diagnose-budget`, { method: 'POST' }),
   createAccount: (b) => request('/api/accounts', { method: 'POST', body: JSON.stringify(b) }),
   updateAccount: (id, b) => request(`/api/accounts/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteAccount: (id) => request(`/api/accounts/${id}`, { method: 'DELETE' }),
@@ -65,6 +66,7 @@ export const api = {
   testEmail: () => request('/api/breaker/test-email', { method: 'POST' }),
   mailStatus: () => request('/api/breaker/mail-status'),
   checkMailNow: () => request('/api/breaker/check-mail-now', { method: 'POST' }),
+  diagnoseMail: () => request('/api/breaker/diagnose-mail', { method: 'POST' }),
 
   events: (limit = 50) => request(`/api/events?limit=${limit}`),
   clearEvents: (params = {}) => {

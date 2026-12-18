@@ -230,6 +230,70 @@ class OracleProvider(BaseProvider):
             )
             return ""
 
+    def diagnose_budget(self, credentials: dict[str, Any]) -> dict:
+        """分阶段诊断费用/流量 API，返回每步结果，供面板「诊断」按钮定位 404 根因。
+
+        重点展示：凭证 region、手动 home_region、自动识别 home_region、实际用于
+        Usage/Budget 的 region，以及 Usage 与 Budget 各自调用是否成功。
+        """
+        steps: list[dict] = []
+
+        def step(name: str, ok: bool, detail: str) -> None:
+            steps.append({"step": name, "ok": ok, "detail": str(detail)[:300]})
+
+        cfg_region = credentials.get("region") or ""
+        manual_home = credentials.get("home_region") or ""
+        step("凭证配置", True, f"region={cfg_region or '(空)'} home_region={manual_home or '(空)'}")
+
+        try:
+            _, identity, budget_client, usage = self._clients(credentials)
+        except Exception as exc:  # noqa: BLE001
+            step("创建 OCI 客户端", False, f"{type(exc).__name__}: {exc}")
+            return {"ok": False, "steps": steps,
+                    "suggestion": "客户端创建失败：检查凭证 OCID/指纹/私钥是否正确"}
+
+        # 自动识别 home region（用同一 identity 客户端；命中缓存则直接返回）
+        auto_home = self._home_region(identity, credentials)
+        used_billing = manual_home or auto_home or cfg_region
+        step("Home Region 识别", bool(manual_home or auto_home),
+             f"手动={manual_home or '(空)'} 自动识别={auto_home or '(空)'} → 实际使用={used_billing or '(空)'}")
+        if not manual_home and not auto_home:
+            step("Home Region 识别", False,
+                 "自动识别为空且未手动配置，费用/流量查询会 404——请在账号凭证填 home_region")
+
+        compartment = credentials.get("compartment_ocid") or credentials.get("tenancy_ocid") or ""
+        # Usage API 实测
+        if usage is None:
+            step("Usage API", False, "Usage 客户端不可用（SDK 版本或凭证问题）")
+        else:
+            try:
+                by_cur = self._usage_cost_by_currency(usage, compartment)
+                step("Usage API", True, f"查询成功，币种金额={by_cur}")
+            except Exception as exc:  # noqa: BLE001
+                raw = str(exc)
+                step("Usage API", False, f"{type(exc).__name__}: {raw}")
+                if "404" in raw or "NotAuthorizedOrNotFound" in raw:
+                    step("Usage API 诊断", False,
+                         f"404 通常因 region 非 home region（当前={used_billing}）或该账号未开通 Usage API 权限")
+        # Budget API 实测
+        if budget_client is None:
+            step("Budget API", False, "Budget 客户端不可用（SDK 版本问题）")
+        else:
+            try:
+                budgets = budget_client.list_budgets(compartment_id=compartment).data
+                step("Budget API", True, f"查询成功，预算条目数={len(budgets)}")
+            except Exception as exc:  # noqa: BLE001
+                step("Budget API", False, f"{type(exc).__name__}: {exc}")
+
+        ok = any(s["ok"] and s["step"] in ("Usage API", "Budget API") for s in steps)
+        suggestion = (
+            "费用/流量查询正常" if ok else
+            "仍 404 时：①在账号凭证手填 home_region（如 us-ashburn-1）；"
+            "②确认该用户属组有 Usage/Budget 读取权限（OCI 控制台 Identity→Groups→Policies）；"
+            "③确认凭证私钥/指纹与 OCI 控制台一致。"
+        )
+        return {"ok": ok, "steps": steps, "suggestion": suggestion}
+
     @staticmethod
     def _compartment(credentials: dict[str, Any], task: Task) -> str:
         return (task.config or {}).get("compartment_id") or credentials.get("compartment_ocid") or credentials["tenancy_ocid"]

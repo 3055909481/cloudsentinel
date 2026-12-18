@@ -20,6 +20,7 @@
             <td class="muted">{{ a.note || '—' }}</td>
             <td>
               <div class="row gap" style="justify-content: flex-end">
+                <button v-if="a.provider === 'oracle'" :disabled="diagnosingId === a.id" @click="doDiagnose(a)">{{ diagnosingId === a.id ? '诊断中…' : '诊断费用' }}</button>
                 <button @click="openEdit(a)">编辑</button>
                 <button class="danger" @click="remove(a)">删除</button>
               </div>
@@ -28,6 +29,18 @@
         </tbody>
       </table>
       <div v-else class="empty">暂无账号，点击右上角新建</div>
+    </div>
+
+    <div v-if="diagResult" class="card" style="margin-bottom: 18px">
+      <div class="row between" style="margin-bottom: 10px">
+        <b>费用/流量诊断 · {{ diagName }}</b>
+        <span class="badge" :class="diagResult.ok ? 'success' : 'danger'">{{ diagResult.ok ? '查询正常' : '存在失败' }}</span>
+      </div>
+      <div v-for="(s, i) in diagResult.steps" :key="i" style="margin-bottom: 6px; font-size: 13px">
+        <span class="badge" :class="s.ok ? 'success' : 'danger'" style="padding: 0 6px; margin-right: 8px">{{ s.ok ? '✓' : '✗' }}</span>
+        <b>{{ s.step }}</b> <span class="muted">{{ s.detail }}</span>
+      </div>
+      <div v-if="diagResult.suggestion" class="hint" style="margin-top: 10px; color: var(--warning)">{{ diagResult.suggestion }}</div>
     </div>
 
     <div v-if="showModal" class="modal-mask" @click.self="showModal = false">
@@ -91,6 +104,9 @@ const editId = ref(null)
 const form = ref({ name: '', provider: 'oracle', enabled: true, note: '' })
 const cred = ref({})
 const origCred = ref({})   // 编辑时脱敏值快照：用于判断字段是否被真正改动
+const diagnosingId = ref(null)
+const diagResult = ref(null)
+const diagName = ref('')
 
 function load() { api.accounts().then(r => accounts.value = r).catch(e => emit('toast', e.message)) }
 function providerLabel(p) { return { oracle: 'Oracle Cloud', dmit: 'DMIT', wap: 'WAP / HiNet', whmcs: '通用 WHMCS' }[p] || p }
@@ -130,6 +146,13 @@ async function save() {
 async function remove(a) {
   if (!confirm(`确认删除账号「${a.name}」？`)) return
   try { await api.deleteAccount(a.id); emit('toast', '已删除'); load() } catch (e) { emit('toast', e.message) }
+}
+async function doDiagnose(a) {
+  if (diagnosingId.value !== null) return
+  diagnosingId.value = a.id; diagResult.value = null; diagName.value = a.name
+  try { diagResult.value = await api.diagnoseBudget(a.id) }
+  catch (e) { emit('toast', '诊断失败：' + e.message) }
+  finally { diagnosingId.value = null }
 }
 onMounted(load)
 </script>

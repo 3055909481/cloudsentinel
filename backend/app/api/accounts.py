@@ -85,3 +85,16 @@ def get_credentials(account_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "账号不存在")
     creds = decrypt_json(row.credentials)
     return {k: mask(str(v)) for k, v in creds.items()}
+
+
+@router.post("/{account_id}/diagnose-budget")
+def diagnose_budget(account_id: int, db: Session = Depends(get_db)):
+    """分阶段诊断该账号的费用/流量 API，定位 404 根因（home region / 权限）。"""
+    row = db.query(Account).filter(Account.id == account_id).first()
+    if not row:
+        raise HTTPException(404, "账号不存在")
+    if row.provider != "oracle":
+        raise HTTPException(400, "仅 Oracle 账号支持费用/流量诊断")
+    creds = decrypt_json(row.credentials)
+    from ..providers.oracle import OracleProvider
+    return OracleProvider().diagnose_budget(creds)

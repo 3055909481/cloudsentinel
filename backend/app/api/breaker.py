@@ -74,3 +74,11 @@ def check_mail_now():
     # 临时清除退避，强制检查一次；检查逻辑内部会自行重建退避状态
     mailwatch._skip_until = 0.0
     return mailwatch.check_mail()
+
+
+@router.post("/diagnose-mail")
+def diagnose_mail():
+    """分阶段诊断 IMAP 连接（连接/ID/登录/收件箱），不影响退避与熔断状态。"""
+    from .. import mailwatch
+
+    return mailwatch.diagnose_imap()

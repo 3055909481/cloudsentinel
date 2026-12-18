@@ -82,6 +82,88 @@ def get_status() -> dict:
     return st
 
 
+def diagnose_imap() -> dict:
+    """分阶段诊断 IMAP 连接，返回每一步结果，不影响退避/熔断状态。
+
+    用于面板「诊断连接」按钮：把「连接→ID→登录→收件箱」拆开，
+    明确失败在哪一步，并给出针对性建议（授权码错误 vs 限流 vs 网络）。
+    """
+    cfg = _get_setting_raw("imap_config") or {}
+    if isinstance(cfg, dict) and "value" in cfg:
+        cfg = cfg.get("value") or {}
+    host = cfg.get("host") or config.IMAP_HOST
+    port = int(cfg.get("port") or config.IMAP_PORT)
+    user = cfg.get("user") or config.IMAP_USER
+    password = cfg.get("password") or config.IMAP_PASSWORD
+    use_ssl = bool(cfg.get("use_ssl", True))
+    steps: list[dict] = []
+
+    def step(name: str, ok: bool, detail: str) -> None:
+        steps.append({"step": name, "ok": ok, "detail": detail[:300]})
+
+    if not all([host, user, password]):
+        step("配置检查", False, "host/user/password 未配置完整")
+        return {"ok": False, "host": host, "port": port, "user": user, "use_ssl": use_ssl,
+                "steps": steps, "suggestion": "请先在「通知中心」配置 IMAP 四项"}
+
+    is_netease = any(host.endswith(s) for s in ("163.com", "126.com", "yeah.net", "188.com"))
+    step("配置检查", True, f"host={host} port={port} ssl={use_ssl} user={user} 网易系={is_netease}")
+
+    conn = None
+    try:
+        t0 = time.monotonic()
+        try:
+            conn = imaplib.IMAP4_SSL(host, port, timeout=30) if use_ssl else imaplib.IMAP4(host, port, timeout=30)
+            step("TCP/SSL 连接", True, f"连接成功，耗时 {int((time.monotonic()-t0)*1000)}ms")
+        except Exception as e:  # noqa: BLE001
+            step("TCP/SSL 连接", False, f"{type(e).__name__}: {e}")
+            return {"ok": False, "host": host, "port": port, "user": user, "use_ssl": use_ssl,
+                    "steps": steps, "suggestion": "连接失败：检查 host/port/SSL 是否正确（163 IMAP SSL=993，QQ=993）"}
+
+        if is_netease:
+            try:
+                imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
+                typ, dat = conn._simple_command(
+                    "ID", '("name" "cloudsentinel" "version" "1.0" "vendor" "personal" '
+                          f'"support-email" "{user}")')
+                step("IMAP ID（网易必需）", typ == "OK", f"typ={typ} {str(dat)[:120]}")
+            except Exception as e:  # noqa: BLE001
+                step("IMAP ID（网易必需）", False, f"{type(e).__name__}: {e}")
+
+        try:
+            conn.login(user, password)
+            step("登录认证", True, "LOGIN 成功")
+        except Exception as e:  # noqa: BLE001
+            raw = str(e)
+            step("登录认证", False, f"{type(e).__name__}: {raw}")
+            if "Login error or password error" in raw or "Authentication failed" in raw:
+                suggestion = (
+                    "认证失败，两种可能：①授权码错误/过期——去邮箱设置重新生成授权码（163/QQ 是16位授权码，"
+                    "不是登录密码），注意前后无空格；②163 短时限流——若之前刚成功过、授权码没改，"
+                    "多为同一 IP 短时间重复登录被临时拒绝，等 5-10 分钟会自动恢复。"
+                    "可用手机热点换 IP 验证：换 IP 后能登录=限流，仍失败=授权码问题。"
+                )
+            else:
+                suggestion = "登录失败：按错误原文排查授权码与账号状态"
+            return {"ok": False, "host": host, "port": port, "user": user, "use_ssl": use_ssl,
+                    "steps": steps, "suggestion": suggestion}
+
+        try:
+            typ, dat = conn.select("INBOX", readonly=True)
+            step("打开收件箱", typ == "OK", f"typ={typ} {str(dat)[:120]}")
+        except Exception as e:  # noqa: BLE001
+            step("打开收件箱", False, f"{type(e).__name__}: {e}")
+
+        return {"ok": True, "host": host, "port": port, "user": user, "use_ssl": use_ssl,
+                "steps": steps, "suggestion": "邮箱通道正常，可正常监控超支告警"}
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _get_mail_interval() -> int:
     """读取面板可配的邮箱检查周期（秒）；未配置回退到环境变量默认值。"""
     raw = _get_setting_raw("mail_check_interval")
