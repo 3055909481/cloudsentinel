@@ -96,6 +96,13 @@ class EventBus:
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         return list(self._buffer)[-limit:]
 
+    def clear_buffer(self) -> None:
+        """清空内存广播缓冲（配合清空事件日志，避免 SSE 旧事件回流）。"""
+        try:
+            self._buffer.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
     def sse_format(self, payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 

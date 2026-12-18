@@ -62,6 +62,13 @@ export const api = {
   testEmail: () => request('/api/breaker/test-email', { method: 'POST' }),
 
   events: (limit = 50) => request(`/api/events?limit=${limit}`),
+  clearEvents: (params = {}) => {
+    const q = new URLSearchParams()
+    if (params.level) q.set('level', params.level)
+    if (params.before_id != null) q.set('before_id', params.before_id)
+    const qs = q.toString()
+    return request(`/api/events${qs ? '?' + qs : ''}`, { method: 'DELETE' })
+  },
   acquisitions: (limit = 50) => request(`/api/events/acquisitions?limit=${limit}`),
 
   settings: () => request('/api/settings'),

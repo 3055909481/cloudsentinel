@@ -114,6 +114,15 @@ tr:last-child td { border-bottom: none; }
 .timeline-item { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
 .timeline-item:last-child { border-bottom: none; }
 .timeline-item .time { color: var(--muted); white-space: nowrap; }
+/* 事件日志：可展开详情 */
+.event-row { border-bottom: 1px solid var(--border); }
+.event-row .timeline-item { border-bottom: none; padding-bottom: 4px; }
+.event-row.event-open .timeline-item { border-bottom: 1px dashed var(--border); }
+.event-detail { padding: 8px 12px 12px 12px; background: var(--panel-2); border-radius: 6px; margin: 2px 0 10px 0; }
+.detail-grid { display: grid; grid-template-columns: 70px 1fr; gap: 4px 10px; font-size: 12px; }
+.detail-k { color: var(--muted); font-size: 11px; }
+.detail-v { word-break: break-all; }
+.detail-pre { margin: 4px 0 0 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }
 .progress { height: 6px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
 .progress > div { height: 100%; border-radius: 4px; }
 .toast { position: fixed; bottom: 24px; right: 24px; background: var(--panel-2); border: 1px solid var(--border); border-left: 3px solid var(--accent); padding: 12px 18px; border-radius: 8px; z-index: 99; box-shadow: 0 8px 30px rgba(0,0,0,.3); }

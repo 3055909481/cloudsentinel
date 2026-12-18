@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,31 @@ def list_events(limit: int = Query(50, le=500), level: str | None = None, db: Se
     if level:
         q = q.filter(Event.level == level)
     return q.order_by(Event.id.desc()).limit(limit).all()
+
+
+@router.delete("")
+def clear_events(
+    level: str | None = None,
+    before_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    """清空事件日志。
+
+    - 不带参数：清空全部
+    - level=info：只清指定等级
+    - before_id=N：只清 id <= N 的旧事件（保留最新的）
+    抢到记录（acquisitions）不受影响。
+    """
+    q = db.query(Event)
+    if level:
+        q = q.filter(Event.level == level)
+    if before_id is not None:
+        q = q.filter(Event.id <= before_id)
+    deleted = q.delete(synchronize_session=False)
+    db.commit()
+    # 同步清掉内存广播缓冲，避免 SSE 重连时旧事件回流
+    bus.clear_buffer()
+    return {"ok": True, "deleted": deleted}
 
 
 @router.get("/acquisitions", response_model=list[AcquisitionOut])
