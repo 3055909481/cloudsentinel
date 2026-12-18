@@ -25,7 +25,7 @@ PANEL_SECRET_KEY=<粘贴密钥>
 PANEL_PASSWORD=你的强密码
 DRY_RUN=true
 BUDGET_CHECK_INTERVAL=600
-MAIL_CHECK_INTERVAL=60
+MAIL_CHECK_INTERVAL=180
 ARM_ALLOW_HIGH_SPEC=false
 EOF
 
@@ -45,7 +45,7 @@ services:
       PANEL_PASSWORD: "${PANEL_PASSWORD:-}"
       DRY_RUN: "${DRY_RUN:-true}"
       BUDGET_CHECK_INTERVAL: "${BUDGET_CHECK_INTERVAL:-600}"
-      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-60}"
+      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-180}"
       ARM_ALLOW_HIGH_SPEC: "${ARM_ALLOW_HIGH_SPEC:-false}"
 EOF
 
@@ -218,7 +218,7 @@ PANEL_SECRET_KEY=<粘贴随机密钥>      # 必改，且之后不要变，否�
 PANEL_PASSWORD=                       # 面板登录密码，强烈建议设置；留空则自动生成随机密码
 GRAB_INTERVAL=60                      # 全局兜底间隔（秒）；Oracle 任务默认 300 秒，以任务配置为准
 BUDGET_CHECK_INTERVAL=600             # 预算检查间隔（秒）
-MAIL_CHECK_INTERVAL=60                # 邮箱检查间隔（秒）
+MAIL_CHECK_INTERVAL=180                # 邮箱检查间隔（秒）
 ARM_ALLOW_HIGH_SPEC=false             # 保持 false：只抢 1+6 / 2+12
 DRY_RUN=true                          # 首次部署先 true 演练，确认链路后再改 false
 ```
@@ -535,6 +535,17 @@ docker compose logs grabber
 # - 端口 8899 被占用 → 改 compose 宿主端口
 # - 内存不足 → 增加 swap 或换更大设备
 ```
+
+### Q3.5：邮箱监控报 `LOGIN Login error or password error`（但授权码是对的）
+
+诊断：授权码、账号、SSL 都正确时，这个错通常是 **163/QQ 的 IMAP 登录限流**——检查太频繁（旧版 60 秒一次）或连接未正常关闭，服务端会临时拒绝登录，表现为通用的 LOGIN 错误。现象是**成功与失败交替出现**。
+
+处理：
+1. 升级到 v1.2.3+（修复了异常路径不关闭连接的问题，并把默认间隔从 60 秒调到 180 秒）
+2. 若仍偶发，把 `.env` 的 `MAIL_CHECK_INTERVAL` 调到 300 秒：`docker compose up -d` 重启生效
+3. 不要用多个客户端同时登录同一邮箱跑监控（会互相挤掉连接）
+
+> 这个错是监控通道的临时故障，**不影响熔断主链路**（OCI 预算 API 每 10 分钟查账照常工作），也不影响抢机任务。
 
 ### Q3：邮箱监控不触发
 

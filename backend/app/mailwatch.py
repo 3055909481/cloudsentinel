@@ -118,6 +118,7 @@ def check_mail() -> dict:
     kws = _keywords()
     if not kws:
         emit("warning", "熔断关键词为空，邮箱监控不会触发；请在「设置」页配置关键词", provider="mailwatch")
+    conn = None
     try:
         if use_ssl:
             conn = imaplib.IMAP4_SSL(host, port, timeout=30)
@@ -166,7 +167,6 @@ def check_mail() -> dict:
             scanned += 1
             matched.append({"subject": subject, "from": sender, "keywords": hit})
 
-        conn.logout()
         # 更新最后检查时间
         db = SessionLocal()
         try:
@@ -188,3 +188,12 @@ def check_mail() -> dict:
     except Exception as exc:  # noqa: BLE001
         emit("danger", f"邮箱监控失败：{str(exc)[:200]}", provider="mailwatch")
         return {"status": "error", "error": str(exc)[:200]}
+    finally:
+        # 关键：无论成功或异常都必须关闭连接。
+        # 163/QQ 对同一账号的并发 IMAP 连接数有限制，异常路径不 logout
+        # 会导致连接泄漏，后续登录被服务端拒绝（表现为 LOGIN error or password error）。
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:  # noqa: BLE001 关闭失败不影响主流程
+                pass

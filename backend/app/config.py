@@ -36,7 +36,8 @@ IMAP_PASSWORD = os.getenv("IMAP_PASSWORD", "")
 # 全局调度默认间隔（秒）
 DEFAULT_GRAB_INTERVAL = int(os.getenv("GRAB_INTERVAL", "60"))
 BUDGET_CHECK_INTERVAL = int(os.getenv("BUDGET_CHECK_INTERVAL", "600"))
-MAIL_CHECK_INTERVAL = int(os.getenv("MAIL_CHECK_INTERVAL", "60"))
+# 邮箱检查间隔：60 秒太频繁，163/QQ 易触发登录限流；默认 180 秒更稳
+MAIL_CHECK_INTERVAL = int(os.getenv("MAIL_CHECK_INTERVAL", "180"))
 
 # Oracle ARM 规格策略：默认只启用 2+12，3+18 / 4+24 需页面手动开启
 ARM_ALLOW_HIGH_SPEC = os.getenv("ARM_ALLOW_HIGH_SPEC", "false").lower() == "true"

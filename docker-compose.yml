@@ -18,7 +18,7 @@ services:
       # 调度间隔（秒）
       GRAB_INTERVAL: "${GRAB_INTERVAL:-60}"
       BUDGET_CHECK_INTERVAL: "${BUDGET_CHECK_INTERVAL:-600}"
-      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-60}"
+      MAIL_CHECK_INTERVAL: "${MAIL_CHECK_INTERVAL:-180}"
       # Oracle ARM 高规格全局开关（默认关闭）
       ARM_ALLOW_HIGH_SPEC: "${ARM_ALLOW_HIGH_SPEC:-false}"
       # 演练模式（默认关闭）
