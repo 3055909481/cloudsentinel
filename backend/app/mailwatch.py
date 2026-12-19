@@ -18,11 +18,39 @@ from .events import emit
 from .models import Setting
 
 # 163/QQ 对同一账号短时间重复登录会临时限流（表现为 LOGIN error or password error）。
-# 三层防护：并发锁（避免重叠扫描）+ 登录重试（瞬时抖动）+ 连续失败退避（让服务端冷却）。
+# 采用「长连接 + NOOP」策略：登录一次保持连接，后续每轮只用 NOOP 探活 + 查新邮件，
+# 连接断开才重登。登录频率从每分钟 1 次降到每 30 分钟 1 次（163 空闲超时后重连）。
 _mail_lock = threading.Lock()
 _consecutive_login_failures = 0
 _skip_until = 0.0  # 退避截止的 monotonic 时间戳
-MAX_LOGIN_RETRIES = 3
+
+# 持久会话：跨调度复用同一条 IMAP 连接，避免反复 LOGIN。
+# key = host/user 指纹，配置变化即失效重连；seen_uids 记录已处理邮件，防止重复触发。
+_session: dict = {
+    "conn": None,
+    "key": "",
+    "seen_uids": set(),
+    "connected_at": 0.0,
+    "retry_after": 0.0,  # 重连失败后的冷却时间戳（monotonic）
+}
+SESSION_MAX_AGE = 1500  # 25 分钟主动重连一次，规避服务端空闲断开（163 通常 30 分钟）
+
+
+def _close_session() -> None:
+    """关闭并清空持久会话（重连/配置变化时调用）。"""
+    conn = _session.get("conn")
+    if conn is not None:
+        try:
+            conn.logout()
+        except Exception:  # noqa: BLE001
+            try:
+                conn.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+    _session["conn"] = None
+    _session["key"] = ""
+    _session["seen_uids"] = set()
+    _session["connected_at"] = 0.0
 
 # 可观测状态：让面板能判断「邮箱监控到底在不在正常跑」
 _status: dict = {
@@ -306,6 +334,40 @@ def check_mail() -> dict:
         _mail_lock.release()
 
 
+def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: bool, key: str):
+    """返回可用的持久 IMAP 连接；必要时登录（配置变化/连接失效/超时）。
+
+    长连接策略：只在首次、配置变化、连接断开或超过 SESSION_MAX_AGE 时重新 LOGIN，
+    其余轮次复用同一连接，从根本上避免 163/QQ 的「短时间重复登录」限流。
+    """
+    now = time.monotonic()
+    conn = _session.get("conn")
+
+    # 重连冷却：上次登录失败后至少等 60 秒，避免连续 LOGIN 触发风控
+    if conn is None and now < _session.get("retry_after", 0):
+        return None
+
+    # 连接有效且未超时且配置未变 → 直接复用
+    if conn is not None and _session.get("key") == key and (now - _session.get("connected_at", 0)) < SESSION_MAX_AGE:
+        return conn
+
+    # 需要（重）登录：先关旧连接
+    if conn is not None:
+        _close_session()
+
+    def _factory():
+        return imaplib.IMAP4_SSL(host, port, timeout=30) if use_ssl else imaplib.IMAP4(host, port, timeout=30)
+
+    new_conn = _login(_factory, user, password)  # 单次登录，失败即抛
+    _session["conn"] = new_conn
+    _session["key"] = key
+    _session["seen_uids"] = set()  # 新会话重建基线，历史邮件不触发
+    _session["connected_at"] = now
+    _session["retry_after"] = 0.0
+    emit("info", f"邮箱长连接已建立（{host}），后续用 NOOP 保活，不再每分钟登录", provider="mailwatch")
+    return new_conn
+
+
 def _check_mail_unlocked() -> dict:
     """执行一次邮箱扫描。命中超支邮件则调用 breaker.trip()。
 
@@ -337,23 +399,39 @@ def _check_mail_unlocked() -> dict:
     kws = _keywords()
     if not kws:
         emit("warning", "熔断关键词为空，邮箱监控不会触发；请在「设置」页配置关键词", provider="mailwatch")
-    conn = None
+    key = f"{host}|{port}|{use_ssl}|{user}"
     try:
-        def _factory():
-            if use_ssl:
-                return imaplib.IMAP4_SSL(host, port, timeout=30)
-            return imaplib.IMAP4(host, port, timeout=30)
+        conn = _ensure_session(host, port, user, password, use_ssl, key)
+        if conn is None:  # 处于重连冷却期
+            remain = int(_session["retry_after"] - time.monotonic())
+            _status.update(last_status="backoff", last_message=f"重连冷却中，剩余 {remain} 秒")
+            return {"status": "skipped", "reason": "reconnect_cooldown", "remain_sec": max(remain, 0)}
 
-        # 单次登录（不重试）+ IMAP ID 自报家门（163/126/yeah.net 必需）
-        conn = _login(_factory, user, password)
-        _consecutive_login_failures = 0  # 登录成功即清零
-        conn.select("INBOX", readonly=True)  # 只读，避免意外改写邮箱状态
+        # NOOP 探活（长连接保活）；连接失效由 _ensure_session 已处理
+        conn.noop()
+        _consecutive_login_failures = 0  # 连接可用即清零
+
+        # 只读选中收件箱
+        conn.select("INBOX", readonly=True)
         since = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
         typ, data = conn.search(None, f'(SINCE {since})')
         ids = data[0].split() if data and data[0] else []
+
+        # 只处理「本次新出现」的 UID；首次连接建立基线，不触发历史邮件。
+        seen: set[bytes] = _session["seen_uids"]
+        new_ids = [mid for mid in ids if mid not in seen]
+        first_run = not seen
+        if first_run:
+            seen.update(ids)
+            _status.update(last_status="ok", last_success=datetime.now(),
+                           last_message=f"已建立邮件基线（{len(ids)} 封），历史邮件不触发", scanned=0)
+            _status_emit("ok", _status["last_message"])
+            return {"status": "ok", "scanned": 0, "baseline": True}
+
         scanned = 0
         matched = []
-        for mid in ids[-100:]:  # 最多扫最近 100 封
+        for mid in new_ids[-100:]:  # 最多处理最近 100 封新邮件
+            seen.add(mid)  # 无论是否命中都标记，避免重复处理
             typ, msg_data = conn.fetch(mid, "(RFC822)")
             if not msg_data or not msg_data[0]:
                 continue
@@ -362,7 +440,6 @@ def _check_mail_unlocked() -> dict:
             sender = _decode(msg.get("From"))
             domain = _sender_domain(sender)
             text = f"{subject}\n{_body_of(msg)}".lower()
-
             # 校验 1：发件人域名白名单
             if not _domain_ok(domain, sender_domains):
                 continue
@@ -395,34 +472,22 @@ def _check_mail_unlocked() -> dict:
             emit("danger", reason, provider="mailwatch", data={"matched": matched[:5]})
             breaker.trip(reason, source="mail")
             return {"status": "tripped", "scanned": scanned, "matched": matched}
-        msg_ok = f"邮箱扫描完成：{scanned} 封，无超支告警"
+        msg_ok = f"邮箱扫描完成：{len(new_ids)} 封新邮件，无超支告警"
         _status.update(last_status="ok", last_success=datetime.now(), last_message=msg_ok, scanned=scanned,
                        backoff_until=None)
-        # 只在「从失败恢复」或首次成功时 emit 一条，避免每轮扫描都刷屏。
-        # 平时成功状态在面板「邮箱监控状态」卡片里随时可看，无需写事件流。
-        _status_emit("ok", msg_ok)
-        return {"status": "ok", "scanned": scanned, "matched": []}
+        _status_emit("ok", msg_ok)  # 内建去重：仅状态变化时 emit
+        return {"status": "ok", "scanned": scanned, "matched": [], "new_mails": len(new_ids)}
     except Exception as exc:  # noqa: BLE001
+        # 连接失效/NOOP 失败：丢弃会话，下次重登（不是每分钟都登，所以不会触发限流）
+        _close_session()
         _consecutive_login_failures += 1
-        # 连续失败时指数退避，避免高频重试进一步激怒 163 限流：
-        # 1次→跳过 1 轮，2次→2 轮…封顶 8 轮。
-        # 用面板可配周期计算，周期拉长后退避时长同步拉长。
         interval = _get_mail_interval()
-        skip_rounds = min(2 ** (_consecutive_login_failures - 1), 8)
+        skip_rounds = min(2 ** (_consecutive_login_failures - 1), 4)  # 长连接下封顶 4 轮
         backoff_sec = skip_rounds * interval
         _skip_until = time.monotonic() + backoff_sec
-        fail_msg = f"邮箱监控失败（第 {_consecutive_login_failures} 次，退避 {skip_rounds} 轮/{backoff_sec // 60} 分钟）：{str(exc)[:160]}"
+        _session["retry_after"] = time.monotonic() + 60  # 重连至少间隔 60 秒，避免连续 LOGIN
+        fail_msg = f"邮箱连接异常（第 {_consecutive_login_failures} 次，退避 {backoff_sec // 60} 分钟）：{str(exc)[:160]}"
         _status.update(last_status="error", last_message=fail_msg,
                        backoff_until=datetime.now() + timedelta(seconds=backoff_sec))
-        # 只发一条：状态变化事件已含失败详情，不再重复 emit danger
         _status_emit("error", fail_msg)
         return {"status": "error", "error": str(exc)[:200], "backoff_rounds": skip_rounds}
-    finally:
-        # 关键：无论成功或异常都必须关闭连接。
-        # 163/QQ 对同一账号的并发 IMAP 连接数有限制，异常路径不 logout
-        # 会导致连接泄漏，后续登录被服务端拒绝（表现为 LOGIN error or password error）。
-        if conn is not None:
-            try:
-                conn.logout()
-            except Exception:  # noqa: BLE001 关闭失败不影响主流程
-                pass

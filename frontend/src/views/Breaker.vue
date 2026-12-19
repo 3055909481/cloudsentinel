@@ -63,7 +63,7 @@
         <button @click="saveMailInterval" :disabled="savingInterval">{{ savingInterval ? '保存中…' : '应用周期' }}</button>
       </div>
       <div class="hint" style="margin-top: 8px">
-        163 / QQ 对登录频率敏感，周期建议 ≥ 300 秒；失败会指数退避，成功后自动清零。「立即检查」可跳过退避手动验证一次；「诊断连接」分阶段定位失败点。
+        采用长连接保活：登录一次后靠 NOOP 检测新邮件，不再每分钟登录，彻底避开 163/QQ 的登录限流。此周期是「新邮件检测间隔」，建议 60~300 秒；连接断开才自动重登。「立即检查」手动验证一次；「诊断连接」分阶段定位失败点。
       </div>
       <div v-if="diagnosis" class="card" style="background: var(--panel-2); padding: 12px; margin-top: 12px">
         <div class="row between" style="margin-bottom: 8px">
