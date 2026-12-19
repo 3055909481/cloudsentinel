@@ -58,7 +58,7 @@ def test_auto_generated_password_not_leaked_in_events(temp_db, monkeypatch):
         db.close()
 
 
-def test_settings_redaction_and_admin_password_blocked(client, auth_headers, temp_db):
+def test_settings_redaction_and_admin_password_blocked(client, temp_db):
     # 写入敏感设置
     db = temp_db()
     try:
@@ -82,12 +82,17 @@ def test_settings_redaction_and_admin_password_blocked(client, auth_headers, tem
     finally:
         db.close()
 
+    # 改写 admin_password 后需用新密码重新登录获取 JWT
+    login_resp = client.post("/api/auth/login", json={"password": "secret99"})
+    assert login_resp.status_code == 200
+    headers = {"Authorization": f"Bearer {login_resp.json()['token']}"}
+
     # admin_password 通用接口必须返回 403
-    assert client.get("/api/settings/admin_password", headers=auth_headers).status_code == 403
-    assert client.put("/api/settings/admin_password", json={"value": "hacked"}, headers=auth_headers).status_code == 403
+    assert client.get("/api/settings/admin_password", headers=headers).status_code == 403
+    assert client.put("/api/settings/admin_password", json={"value": "hacked"}, headers=headers).status_code == 403
 
     # 列表导出必须脱敏
-    resp = client.get("/api/settings", headers=auth_headers)
+    resp = client.get("/api/settings", headers=headers)
     assert resp.status_code == 200
     items = {x["key"]: x["value"] for x in resp.json()}
     assert "admin_password" not in items

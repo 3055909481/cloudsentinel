@@ -201,8 +201,8 @@ def test_oracle_bandwidth_daily_dedup_and_multi_account_quota(temp_db, monkeypat
         SimpleNamespace(service="VCN", sku_name="Outbound Data Transfer", unit="GB", computed_quantity=10.0, time_usage_started="2026-12-01T00:00:00Z"),  # 同日多币种重复
         SimpleNamespace(service="VCN", sku_name="Outbound Data Transfer", unit="GB", computed_quantity=10.0, time_usage_started="2026-12-02T00:00:00Z"),  # 不同日同量，不能误去重
     ]
-    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (None, None, None, object()))
-    monkeypatch.setattr(op, "_usage_request", lambda *a, **kw: SimpleNamespace(data=SimpleNamespace(items=items)))
+    monkeypatch.setattr(OracleProvider, "_clients", lambda self, creds, region=None: (None, None, None, object()))
+    monkeypatch.setattr(OracleProvider, "_usage_request", lambda self, *a, **kw: SimpleNamespace(data=SimpleNamespace(items=items)))
 
     bw = op.check_bandwidth({"tenancy_ocid": "t1"}, "t1")
     assert bw["used_gb"] == 20.0
