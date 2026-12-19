@@ -8,7 +8,7 @@
         <div class="brand-mark">V</div>
         <div>
           <div class="brand-name">云猎哨兵</div>
-          <div class="brand-sub">CloudSentinel</div>
+          <div class="brand-sub">CloudSentinel<span v-if="version"> · {{ version }}</span></div>
         </div>
       </div>
 
@@ -40,6 +40,7 @@
       <header class="topbar">
         <div class="crumb">{{ $route.meta.title }}</div>
         <div class="topbar-actions">
+          <span v-if="version" class="badge muted" style="font-size:11px;margin-right:10px">{{ version }}</span>
           <span class="muted" style="font-size:12px">{{ clock }}</span>
           <button style="margin-left:12px;font-size:12px" @click="logout">退出</button>
         </div>
@@ -62,6 +63,7 @@ import { menuItems } from './router'
 const router = useRouter()
 const menu = menuItems()
 const tripped = ref(false)
+const version = ref('')
 const theme = ref(localStorage.getItem('theme') || 'dark')
 const clock = ref('')
 const toast = ref('')
@@ -96,6 +98,11 @@ function refreshBreaker() {
   if (!getToken()) return
   api.breaker().then(d => { tripped.value = d.tripped }).catch(() => {})
 }
+function loadVersion() {
+  api.get('/api/health').then(d => {
+    if (d && d.version) version.value = String(d.version).startsWith('v') ? d.version : `v${d.version}`
+  }).catch(() => {})
+}
 function logout() {
   setToken('')
   router.replace('/login')
@@ -105,6 +112,7 @@ function logout() {
 onMounted(() => {
   applyTheme()
   refreshBreaker()
+  loadVersion()
   clockTimer = setInterval(() => {
     clock.value = new Date().toLocaleString('zh-CN', { hour12: false })
   }, 1000)
