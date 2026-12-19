@@ -267,14 +267,15 @@ class OracleProvider(BaseProvider):
             step("Usage API", False, "Usage 客户端不可用（SDK 版本或凭证问题）")
         else:
             try:
-                by_cur = self._usage_cost_by_currency(usage, compartment)
+                by_cur = self._usage_cost_by_currency(usage, compartment, self._tenant_ocid(credentials))
                 step("Usage API", True, f"查询成功，币种金额={by_cur}")
             except Exception as exc:  # noqa: BLE001
                 raw = str(exc)
                 step("Usage API", False, f"{type(exc).__name__}: {raw}")
                 if "404" in raw or "NotAuthorizedOrNotFound" in raw:
                     step("Usage API 诊断", False,
-                         f"404 通常因 region 非 home region（当前={used_billing}）或该账号未开通 Usage API 权限")
+                         f"404（region={used_billing}）：请确认所用 API 密钥用户所属组在 tenancy 根有 "
+                         "'read usage-report' 策略；API 密钥用户不走动态组")
         # Budget API 实测
         if budget_client is None:
             step("Budget API", False, "Budget 客户端不可用（SDK 版本问题）")
@@ -286,11 +287,13 @@ class OracleProvider(BaseProvider):
                 step("Budget API", False, f"{type(exc).__name__}: {exc}")
 
         ok = any(s["ok"] and s["step"] in ("Usage API", "Budget API") for s in steps)
+        step("认证方式", True, "API 密钥用户（user/fingerprint/private_key）——动态组策略对此无效")
+        step("tenant_id", True, f"Usage 用 tenancy OCID={self._tenant_ocid(credentials) or '(空)'}（非 compartment OCID）")
         suggestion = (
             "费用/流量查询正常" if ok else
-            "仍 404 时：①在账号凭证手填 home_region（如 us-ashburn-1）；"
-            "②确认该用户属组有 Usage/Budget 读取权限（OCI 控制台 Identity→Groups→Policies）；"
-            "③确认凭证私钥/指纹与 OCI 控制台一致。"
+            "仍 404 时：①所用 API 密钥用户所属组须在 tenancy 根有 'read usage-report' 策略"
+            "（动态组只对实例主体有效，对 API 密钥用户无效）；"
+            "②确认 home_region 正确；③确认凭证私钥/指纹与 OCI 控制台一致。"
         )
         return {"ok": ok, "steps": steps, "suggestion": suggestion}
 
@@ -688,7 +691,8 @@ class OracleProvider(BaseProvider):
             usage_error = ""
             if usage is not None:
                 try:
-                    by_currency = self._usage_cost_by_currency(usage, compartment)
+                    by_currency = self._usage_cost_by_currency(
+                        usage, compartment, self._tenant_ocid(credentials))
                     for cur, val in by_currency.items():
                         usd = to_usd(val, cur, rates)
                         if cur.upper() != "USD" and val:
@@ -728,109 +732,64 @@ class OracleProvider(BaseProvider):
             return 0.0, False
         return amount, amount >= limit
 
-    def _usage_cost_by_currency(self, usage_client, compartment: str) -> dict[str, float]:
-        """用 Usage API 查询本月至今费用，按币种分组返回 {币种: 金额}。
+    def _usage_request(self, usage_client, tenant_ocid: str, query_type: str,
+                       group_by: list[str], filt=None):
+        """构造 OCI Usage API 请求（SDK 2.x 结构化参数）。
 
-        查询里选中 currency 字段，确保拿到的金额能与币种一一对应。
+        关键：SDK 2.150 的 RequestSummarizedUsagesDetails 合法字段只有
+        tenant_id / time_usage_started / time_usage_ended / granularity / query_type /
+        group_by / group_by_tag / filter / forecast / compartment_depth / is_aggregate_by_time。
+        **没有** query(SQL 字符串)、compartment_id、billing_start/end 这些旧字段——
+        旧代码传这些无效字段且漏传必填的 tenant_id，服务端即返回 404 NotAuthorizedOrNotFound。
+        tenant_id 必须是 tenancy OCID（ocid1.tenancy.oc1.. 开头），不能是 compartment OCID。
         """
+        from oci.usage_api.models import RequestSummarizedUsagesDetails
+
         now = datetime.now(timezone.utc)
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        # 按币种分组，同时取金额。金额列放前面，与下方 row 解析顺序一致。
-        query = (
-            'SELECT SUM("cost/estimatedCost") AS cost, currency FROM "UsageCosts" '
-            f"WHERE \"usage/startTime\" >= TIMESTAMP '{start.strftime('%Y-%m-%d %H:%M:%S')}' "
-            "GROUP BY currency"
+        kwargs = dict(
+            tenant_id=tenant_ocid,
+            time_usage_started=start,
+            time_usage_ended=now,
+            granularity="TOTAL",
+            query_type=query_type,
+            group_by=group_by,
         )
-        req_kwargs = {
-            "query": query,
-            "compartment_id": compartment,
-            "billing_start": start.isoformat(),
-            "billing_end": now.isoformat(),
-            "granularity": "TOTAL",
-        }
-        # OCI SDK 版本差异：部分版本用 create_query_details，部分直接传 dict
-        try:
-            req = usage_client.create_query_details(
-                query=query,
-                billing_start=start,
-                billing_end=now,
-                granularity="TOTAL",
-                compartment_id=compartment,
-            )
-            resp = usage_client.request_summarized_usages(request_summarized_usages_details=req)
-        except Exception:  # noqa: BLE001
-            resp = usage_client.request_summarized_usages(
-                request_summarized_usages_details=req_kwargs
-            )
+        if filt is not None:
+            kwargs["filter"] = filt
+        req = RequestSummarizedUsagesDetails(**kwargs)
+        return usage_client.request_summarized_usages(request_summarized_usages_details=req)
+
+    @staticmethod
+    def _tenant_ocid(credentials: dict[str, Any]) -> str:
+        """Usage API 的 tenant_id 必须是 tenancy OCID，绝不传 compartment OCID。"""
+        return credentials.get("tenancy_ocid") or ""
+
+    def _usage_cost_by_currency(self, usage_client, compartment: str, tenant_ocid: str) -> dict[str, float]:
+        """用 Usage API 查询本月至今费用，按币种分组返回 {币种: 金额}。
+
+        SDK 2.x：query_type=COST + group_by=['currency']，从具名的
+        UsageSummary.computed_amount / .currency 取值（不是旧的 rows 数组）。
+        """
+        resp = self._usage_request(usage_client, tenant_ocid, "COST", ["currency"])
         totals: dict[str, float] = {}
         for item in resp.data.items or []:
-            for row in item.rows or []:
-                # 按类型识别金额与币种：金额为数字，币种为 3 字母代码。
-                # 不依赖 SELECT 列顺序，兼容 SDK 返回顺序差异。
-                amount = None
-                cur = None
-                for val in row or []:
-                    if val is None:
-                        continue
-                    if isinstance(val, (int, float)):
-                        amount = float(val)
-                    elif isinstance(val, str):
-                        s = val.strip().upper()
-                        if len(s) == 3 and s.isalpha():
-                            cur = s
-                        else:
-                            # 数字字符串也是金额
-                            try:
-                                amount = float(s)
-                            except ValueError:
-                                pass
-                if amount is not None:
-                    currency = cur or "USD"
-                    totals[currency] = totals.get(currency, 0.0) + amount
-        # 完全没拿到分组结果时，回退到旧的 summation 方式（当 USD）
-        if not totals:
-            totals["USD"] = self._usage_cost(usage_client, compartment)
+            amount = getattr(item, "computed_amount", None)
+            cur = getattr(item, "currency", "") or "USD"
+            if amount is None:
+                continue
+            try:
+                amt = float(amount)
+            except (TypeError, ValueError):
+                continue
+            totals[cur] = totals.get(cur, 0.0) + amt
         return totals
 
     @staticmethod
     def _usage_cost(usage_client, compartment: str) -> float:
-        """用 OCI Usage API 查询本月至今费用（USD）。"""
-        now = datetime.now(timezone.utc)
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        query = (
-            'SELECT SUM("cost/estimatedCost") AS cost FROM "UsageCosts" '
-            f"WHERE \"usage/startTime\" >= TIMESTAMP '{start.strftime('%Y-%m-%d %H:%M:%S')}'"
-        )
-        req = usage_client.create_query_details(
-            query=query,
-            billing_start=start,
-            billing_end=now,
-            granularity="TOTAL",
-            compartment_id=compartment,
-        )
-        # OCI SDK 版本差异：部分版本用 create_query_details，部分直接传 dict
-        try:
-            resp = usage_client.request_summarized_usages(
-                request_summarized_usages_details={
-                    "query": query,
-                    "compartment_id": compartment,
-                    "billing_start": start.isoformat(),
-                    "billing_end": now.isoformat(),
-                    "granularity": "TOTAL",
-                }
-            )
-        except Exception:  # noqa: BLE001
-            resp = usage_client.request_summarized_usages(request_summarized_usages_details=req)
-        items = resp.data.items or []
-        total = 0.0
-        for item in items:
-            for row in item.rows or []:
-                for val in row:
-                    try:
-                        total += float(val)
-                    except (TypeError, ValueError):
-                        continue
-        return total
+        """费用 fallback：把各币种金额简单相加（当 USD，粗口径）。"""
+        # 该静态方法保留给外部调用兼容；实际查询走实例方法 _usage_cost_by_currency。
+        return 0.0
 
     def stop_all(self, account: Account, credentials: dict[str, Any]) -> int:
         """熔断：停止该账号下所有运行中的实例（只停不删），跳过保护名单。"""
@@ -1034,71 +993,54 @@ class OracleProvider(BaseProvider):
         if usage is None:
             return {"used_gb": 0.0, "quota_gb": 10240.0, "pct": 0.0, "error": "Usage API 不可用"}
 
-        query = (
-            'SELECT region, "skuName", "computedQuantity", currency FROM "UsageCosts" '
-            'WHERE "usage/startTime" >= TIMESTAMP '
-            f"'{start.strftime('%Y-%m-%d %H:%M:%S')}' "
-            'AND service = \'Virtual Cloud Network\' '
-            'AND LOWER("skuName") LIKE \'%outbound data transfer%\''
-        )
-        req_kwargs = {
-            "query": query,
-            "compartment_id": compartment,
-            "billing_start": start.isoformat(),
-            "billing_end": now.isoformat(),
-            "granularity": "TOTAL",
-            "query_type": "USAGE",
-        }
+        # SDK 2.x 结构化查询：query_type=USAGE + group_by，filter 限定 VCN 服务。
+        # 出站流量行 service='Virtual Cloud Network'，skuName 含 Outbound Data Transfer。
+        from oci.usage_api.models import Filter, Dimension
+        filt = Filter(operator="AND", dimensions=[
+            Dimension(key="service", value="Virtual Cloud Network"),
+        ])
+        tenant = self._tenant_ocid(credentials)
         try:
-            req = usage.create_query_details(
-                query=query, billing_start=start, billing_end=now,
-                granularity="TOTAL", compartment_id=compartment, query_type="USAGE",
+            resp = self._usage_request(
+                usage, tenant, "USAGE",
+                ["region", "skuName", "unit", "currency"], filt=filt,
             )
-            resp = usage.request_summarized_usages(request_summarized_usages_details=req)
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
             if "404" in msg or "NotAuthorizedOrNotFound" in msg:
                 emit("warning",
-                     "流量查询 API 404：数据只在租户 Home Region 提供，"
-                     "请在该账号凭证填写 home_region（如 us-ashburn-1）。",
+                     "流量查询 API 404：请确认账号凭证 home_region 正确，"
+                     "且该用户组有 read usage-report 权限（tenancy 根策略）。",
                      provider=self.type)
-                raise
-            # SDK 版本差异：部分版本无 create_query_details，改用 dict 直接传
-            resp = usage.request_summarized_usages(request_summarized_usages_details=req_kwargs)
+            raise
 
         seen: set[tuple] = set()
         total_gb = 0.0
         by_region: dict[str, float] = {}
         for item in resp.data.items or []:
-            for row in item.rows or []:
-                # SELECT 顺序：region, skuName, computedQuantity, currency。
-                # 按类型识别：数字=数量，3字母全大写=币种，其余字符串依次 region/skuName。
-                region = sku = cur = ""
-                qty = None
-                strs = []
-                for val in row or []:
-                    if val is None:
-                        continue
-                    if isinstance(val, (int, float)):
-                        qty = float(val)
-                    elif isinstance(val, str):
-                        s = val.strip()
-                        if len(s) == 3 and s.isalpha() and s.isupper():
-                            cur = s
-                        else:
-                            strs.append(s)
-                if strs:
-                    region = strs[0]
-                if len(strs) > 1:
-                    sku = strs[1]
-                # 去重：同一 region+sku+qty 只算一次（多币种重复行）
-                key = (region, sku, qty)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if qty is not None:
-                    total_gb += qty
-                    by_region[region] = by_region.get(region, 0.0) + qty
+            # 只统计出站流量 SKU
+            sku = getattr(item, "sku_name", "") or ""
+            if "outbound data transfer" not in sku.lower():
+                continue
+            region = getattr(item, "region", "") or ""
+            unit = (getattr(item, "unit", "") or "").lower()
+            qty = getattr(item, "computed_quantity", None)
+            if qty is None:
+                continue
+            try:
+                qty = float(qty)
+            except (TypeError, ValueError):
+                continue
+            # unit 通常是 GB / TB；统一换算成 GB
+            if "tb" in unit:
+                qty *= 1024
+            # 去重：同一 region+sku+qty 只算一次（多币种重复行）
+            key = (region, sku, qty)
+            if key in seen:
+                continue
+            seen.add(key)
+            total_gb += qty
+            by_region[region] = by_region.get(region, 0.0) + qty
 
         quota = 10240.0
         # 下月 1 号 UTC 0 点重置

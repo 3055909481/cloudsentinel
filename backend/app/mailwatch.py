@@ -289,9 +289,11 @@ def check_mail() -> dict:
     now = time.monotonic()
     if now < _skip_until:
         remain = int(_skip_until - now)
+        # 退避只是「本轮跳过」，不是需要告警的事件。状态照常更新供面板显示，
+        # 但不写事件流——否则每轮「失败→退避→失败」交替会把 status 在 error/backoff
+        # 之间来回切，_status_emit 的去重键失效，导致每轮刷两条事件。
         _status.update(last_status="backoff", backoff_until=datetime.now() + timedelta(seconds=remain),
                        last_message=f"退避中，剩余 {remain} 秒")
-        _status_emit("backoff", f"退避中，剩余 {remain} 秒，暂不登录邮箱")
         return {"status": "skipped", "reason": "backoff", "remain_sec": remain}
     if not _mail_lock.acquire(blocking=False):
         _status.update(last_status="busy", last_message="上一次扫描尚未结束，跳过本次")
@@ -396,8 +398,9 @@ def _check_mail_unlocked() -> dict:
         msg_ok = f"邮箱扫描完成：{scanned} 封，无超支告警"
         _status.update(last_status="ok", last_success=datetime.now(), last_message=msg_ok, scanned=scanned,
                        backoff_until=None)
+        # 只在「从失败恢复」或首次成功时 emit 一条，避免每轮扫描都刷屏。
+        # 平时成功状态在面板「邮箱监控状态」卡片里随时可看，无需写事件流。
         _status_emit("ok", msg_ok)
-        emit("info", msg_ok, provider="mailwatch")
         return {"status": "ok", "scanned": scanned, "matched": []}
     except Exception as exc:  # noqa: BLE001
         _consecutive_login_failures += 1
