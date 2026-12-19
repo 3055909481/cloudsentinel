@@ -109,9 +109,10 @@ def get_status() -> dict:
             reason = f"上次成功扫描距今 {int(age)} 秒，超过 {int(threshold)} 秒阈值"
     else:
         reason = "从未成功扫描过"
-    if _consecutive_login_failures > 0:
-        healthy = False
-        reason = f"连续失败 {_consecutive_login_failures} 次" + (f"；{reason}" if reason else "")
+    # 关键：连续失败次数>0 不代表异常。163 长连接空闲断连（Connection reset）后
+    # 会自动重连，失败计数短暂为 1，但上次成功可能就在几分钟前——此时服务是健康的。
+    # 真正的异常以「上次成功是否超过阈值」为准（上面已判定），只有久未成功才算异常。
+    # 保留连续失败次数供面板展示，但不作为健康判定的否决条件。
     st["healthy"] = healthy
     st["reason"] = "" if healthy else reason
     st["check_interval"] = interval
