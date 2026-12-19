@@ -239,7 +239,7 @@ class OracleProvider(BaseProvider):
         steps: list[dict] = []
 
         def step(name: str, ok: bool, detail: str) -> None:
-            steps.append({"step": name, "ok": ok, "detail": str(detail)[:300]})
+            steps.append({"step": name, "ok": ok, "detail": str(detail)[:800]})
 
         cfg_region = credentials.get("region") or ""
         manual_home = credentials.get("home_region") or ""
@@ -286,15 +286,48 @@ class OracleProvider(BaseProvider):
             except Exception as exc:  # noqa: BLE001
                 step("Budget API", False, f"{type(exc).__name__}: {exc}")
 
-        ok = any(s["ok"] and s["step"] in ("Usage API", "Budget API") for s in steps)
+        # 流量 API 实测（USAGE）——费用(COST)通不代表流量(USAGE)通，是两条独立查询
+        if usage is not None:
+            try:
+                bw = self.check_bandwidth(credentials, compartment)
+                if bw.get("error"):
+                    step("流量 API(USAGE)", False, f"返回错误：{bw['error']}")
+                else:
+                    step("流量 API(USAGE)", True,
+                         f"本月出站 {bw.get('used_gb')} GB / 配额 {bw.get('quota_gb')} GB；按区域={bw.get('by_region')}")
+            except Exception as exc:  # noqa: BLE001
+                step("流量 API(USAGE)", False, f"{type(exc).__name__}: {str(exc)[:200]}")
+            # 列出 OCI 实际返回的流量相关 USAGE 行，便于定位"没流量显示"根因
+            try:
+                raw = self._usage_request(usage, self._tenant_ocid(credentials), "USAGE",
+                                          ["service", "skuName", "unit", "currency"])
+                samples = []
+                for it in (raw.data.items or [])[:12]:
+                    samples.append(f"{getattr(it, 'service', '')}/{getattr(it, 'sku_name', '')}="
+                                   f"{getattr(it, 'computed_quantity', '')}{getattr(it, 'unit', '')}")
+                step("流量原始行(最多12条)", True,
+                     f"共 {len(raw.data.items or [])} 行：{'; '.join(samples) if samples else '(空)'}")
+            except Exception as exc:  # noqa: BLE001
+                step("流量原始行(最多12条)", False, f"{type(exc).__name__}: {str(exc)[:200]}")
+
+        usage_ok = any(s["ok"] and s["step"] == "Usage API" for s in steps)
+        budget_ok = any(s["ok"] and s["step"] == "Budget API" for s in steps)
+        bw_step = next((s for s in steps if s["step"] == "流量 API(USAGE)"), None)
+        bw_ok = bool(bw_step and bw_step["ok"])
+        ok = (usage_ok or budget_ok) and bw_ok
         step("认证方式", True, "API 密钥用户（user/fingerprint/private_key）——动态组策略对此无效")
         step("tenant_id", True, f"Usage 用 tenancy OCID={self._tenant_ocid(credentials) or '(空)'}（非 compartment OCID）")
-        suggestion = (
-            "费用/流量查询正常" if ok else
-            "仍 404 时：①所用 API 密钥用户所属组须在 tenancy 根有 'read usage-report' 策略"
-            "（动态组只对实例主体有效，对 API 密钥用户无效）；"
-            "②确认 home_region 正确；③确认凭证私钥/指纹与 OCI 控制台一致。"
-        )
+        if ok:
+            suggestion = "费用/流量查询均正常"
+        elif usage_ok or budget_ok:
+            suggestion = ("费用查询正常，但流量查询有异常——请看上面「流量 API(USAGE)」/「流量原始行」两项："
+                          "若原始行为空说明本月确无出站流量；若有 outbound 行但 used_gb=0，检查 SKU 关键词匹配。")
+        else:
+            suggestion = (
+                "仍 404 时：①所用 API 密钥用户所属组须在 tenancy 根有 'read usage-report' 策略"
+                "（动态组只对实例主体有效，对 API 密钥用户无效）；"
+                "②确认 home_region 正确；③确认凭证私钥/指纹与 OCI 控制台一致。"
+            )
         return {"ok": ok, "steps": steps, "suggestion": suggestion}
 
     @staticmethod
@@ -1001,17 +1034,16 @@ class OracleProvider(BaseProvider):
         if usage is None:
             return {"used_gb": 0.0, "quota_gb": 10240.0, "pct": 0.0, "error": "Usage API 不可用"}
 
-        # SDK 2.x 结构化查询：query_type=USAGE + group_by，filter 限定 VCN 服务。
-        # 出站流量行 service='Virtual Cloud Network'，skuName 含 Outbound Data Transfer。
-        from oci.usage_api.models import Filter, Dimension
-        filt = Filter(operator="AND", dimensions=[
-            Dimension(key="service", value="Virtual Cloud Network"),
-        ])
+        # SDK 2.x 结构化查询：query_type=USAGE + group_by。
+        # 关键：不在服务端用 service filter 限定 VCN——OCI 各账号/区域对流量行的
+        # service 命名不统一（"Virtual Cloud Network" / "Networking" 等），一旦命名
+        # 不匹配会把数据全滤掉，表现为"费用正常但流量永远 0"。改为宽松查询，
+        # 在代码里按 SKU 关键词识别出站流量，更可控且便于诊断。
         tenant = self._tenant_ocid(credentials)
         try:
             resp = self._usage_request(
                 usage, tenant, "USAGE",
-                ["region", "skuName", "unit", "currency"], filt=filt,
+                ["service", "region", "skuName", "unit", "currency"],
             )
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
@@ -1022,14 +1054,20 @@ class OracleProvider(BaseProvider):
                      provider=self.type)
             raise
 
+        # 出站流量 SKU 关键词（兼容不同命名）；入站流量排除（入站免费且不计费）。
+        OUTBOUND_KEYS = ("outbound data transfer", "data transfer out", "egress", "data transfer")
+        INBOUND_KEYS = ("inbound", "ingress", "transfer in", "data transfer in")
         seen: set[tuple] = set()
         total_gb = 0.0
         by_region: dict[str, float] = {}
         for item in resp.data.items or []:
-            # 只统计出站流量 SKU
             sku = getattr(item, "sku_name", "") or ""
-            if "outbound data transfer" not in sku.lower():
+            sku_l = sku.lower()
+            if not any(k in sku_l for k in OUTBOUND_KEYS):
                 continue
+            if any(k in sku_l for k in INBOUND_KEYS):
+                continue
+            service = getattr(item, "service", "") or ""
             region = getattr(item, "region", "") or ""
             unit = (getattr(item, "unit", "") or "").lower()
             qty = getattr(item, "computed_quantity", None)
@@ -1039,11 +1077,17 @@ class OracleProvider(BaseProvider):
                 qty = float(qty)
             except (TypeError, ValueError):
                 continue
-            # unit 通常是 GB / TB；统一换算成 GB
+            # 统一换算成 GB（OCI 可能返回 GB/TB/MB/KB/Bytes）
             if "tb" in unit:
                 qty *= 1024
-            # 去重：同一 region+sku+qty 只算一次（多币种重复行）
-            key = (region, sku, qty)
+            elif "mb" in unit:
+                qty /= 1024
+            elif "kb" in unit:
+                qty /= 1024 * 1024
+            elif "byte" in unit:
+                qty /= 1024 ** 3
+            # 去重：同一 service+region+sku+unit+qty 只算一次（多币种重复行）
+            key = (service, region, sku, unit, qty)
             if key in seen:
                 continue
             seen.add(key)

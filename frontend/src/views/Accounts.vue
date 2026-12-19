@@ -38,7 +38,7 @@
       </div>
       <div v-for="(s, i) in diagResult.steps" :key="i" style="margin-bottom: 6px; font-size: 13px">
         <span class="badge" :class="s.ok ? 'success' : 'danger'" style="padding: 0 6px; margin-right: 8px">{{ s.ok ? '✓' : '✗' }}</span>
-        <b>{{ s.step }}</b> <span class="muted">{{ s.detail }}</span>
+        <b>{{ s.step }}</b> <span class="muted" style="white-space: pre-wrap; word-break: break-word">{{ s.detail }}</span>
       </div>
       <div v-if="diagResult.suggestion" class="hint" style="margin-top: 10px; color: var(--warning)">{{ diagResult.suggestion }}</div>
     </div>
