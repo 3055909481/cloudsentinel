@@ -751,7 +751,9 @@ class OracleProvider(BaseProvider):
             tenant_id=tenant_ocid,
             time_usage_started=start,
             time_usage_ended=now,
-            granularity="TOTAL",
+            # TOTAL 虽在 SDK 枚举里，但服务端未实现，传了会报 400 Unknown Granularity。
+            # DAILY 按天返回多条，费用由调用方逐条累加，等价于月总额，且最稳。
+            granularity="DAILY",
             query_type=query_type,
             group_by=group_by,
         )
