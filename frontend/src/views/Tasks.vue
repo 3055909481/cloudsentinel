@@ -29,7 +29,7 @@
             <td>
               <span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span>
               <div v-if="t.cooldown_until && new Date(t.cooldown_until) > now" class="muted" style="font-size:11px;margin-top:3px;color:var(--warning)">
-                限流冷却至 {{ fmt(t.cooldown_until) }}
+                {{ (t.consecutive_rate_limits || 0) > 0 ? '限流冷却至' : '随机长休至' }} {{ fmt(t.cooldown_until) }}
               </div>
             </td>
             <td class="muted">{{ t.interval_sec }}s</td>
@@ -282,7 +282,7 @@ const RESULT_TEXT = {
   rate_limit: 'API 限流', fatal: '致命错误', quota: '配额限制',
   error: '执行异常', exception: '执行异常',
   'skipped:missing': '任务不存在', 'skipped:disabled': '已停用未执行',
-  'skipped:breaker': '熔断中未执行', 'skipped:cooldown': '冷却中未执行',
+  'skipped:breaker': '熔断中未执行', 'skipped:cooldown': '冷却/长休中',
   skipped: '未执行',
 }
 function resultStatusText(r) { return RESULT_TEXT[r.status] || r.status || '未知' }

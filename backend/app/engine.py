@@ -98,13 +98,21 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
             state = db.query(BreakerState).first()
             reason = (state.reason if state else "") or "全局熔断已触发"
             return _skip("skipped:breaker", f"全局熔断中：{reason[:160]}", level="warning", kind="breaker")
-        # 限流退避：冷却期内跳过，不消耗 API 调用
+        # 限流退避 / 随机长休：冷却期内跳过，不消耗 API 调用
         if task.cooldown_until and task.cooldown_until > datetime.now():
             remain = max(0, int((task.cooldown_until - datetime.now()).total_seconds()))
+            is_rate_limit = (task.consecutive_rate_limits or 0) > 0
+            if is_rate_limit:
+                skip_msg = f"限流冷却中，剩余 {remain // 60} 分 {remain % 60} 秒"
+                skip_kind = "cooldown"
+            else:
+                skip_msg = f"随机长休中（防风控），剩余 {remain // 60} 分 {remain % 60} 秒"
+                skip_kind = "rest"
             return _skip(
                 "skipped:cooldown",
-                f"限流冷却中，剩余 {remain // 60} 分 {remain % 60} 秒",
-                level="warning", kind="cooldown",
+                skip_msg,
+                level="warning" if is_rate_limit else "info",
+                kind=skip_kind,
                 detail={"cooldown_until": task.cooldown_until.isoformat(), "remain_sec": remain},
             )
         if task.cooldown_until:
@@ -211,15 +219,20 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
                      provider=task.provider, task_id=task.id,
                      data={"status": "no_stock", "detail": result["detail"]})
             elif task.provider == "oracle":
-                # 实现 rest_probability：按概率进入随机长休（15~45 分钟），打散抢机节奏
+                # 实现 rest_probability：按概率进入随机长休（默认约 10 分钟，8~12 分钟），打散抢机节奏
                 try:
                     rest_prob = float((task.config or {}).get("rest_probability") or 0)
                 except (TypeError, ValueError):
                     rest_prob = 0.0
                 if 0 < rest_prob <= 1 and random.random() < rest_prob:
-                    rest_sec = random.randint(900, 2700)
+                    try:
+                        rest_minutes = max(1, int((task.config or {}).get("rest_minutes") or 10))
+                    except (TypeError, ValueError):
+                        rest_minutes = 10
+                    base_sec = rest_minutes * 60
+                    rest_sec = random.randint(max(60, int(base_sec * 0.8)), max(60, int(base_sec * 1.2)))
                     task.cooldown_until = datetime.now() + timedelta(seconds=rest_sec)
-                    emit("info", f"任务「{task.name}」触发随机长休，冷却 {rest_sec // 60} 分钟",
+                    emit("info", f"任务「{task.name}」触发随机长休，休息 {rest_sec // 60} 分钟",
                          provider=task.provider, task_id=task.id)
         else:
             task.errors += 1

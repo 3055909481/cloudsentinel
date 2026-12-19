@@ -4,16 +4,19 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import smtplib
 import ssl
+import time
 from dataclasses import dataclass
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -196,12 +199,36 @@ def send_webhook(subject: str, body: str, *, url: str = "", meta: dict | None = 
         payload = {"title": subject, "body": body, "url": url, "meta": meta or {}}
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if secret and hook_type == "generic":
+    if secret and hook_type == "dingtalk":
+        timestamp = str(int(time.time() * 1000))
+        string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+        sign = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), string_to_sign, hashlib.sha256).digest()
+        ).decode("utf-8")
+        parts = urlparse(hook_url)
+        q = dict(parse_qsl(parts.query, keep_blank_values=True))
+        q["timestamp"] = timestamp
+        q["sign"] = sign
+        hook_url = urlunparse(parts._replace(query=urlencode(q)))
+    elif secret and hook_type == "generic":
         sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
         headers["X-Signature-256"] = f"sha256={sig}"
     try:
         resp = httpx.post(hook_url, content=raw, headers=headers, timeout=15)
         if 200 <= resp.status_code < 300:
+            # 钉钉/企微/飞书在业务校验失败时仍返回 HTTP 200，需解析 JSON 确认错误码
+            if hook_type in ("dingtalk", "wecom", "feishu"):
+                try:
+                    data = resp.json()
+                except Exception:  # noqa: BLE001
+                    data = None
+                if isinstance(data, dict):
+                    if hook_type in ("dingtalk", "wecom") and data.get("errcode", 0) != 0:
+                        emit("danger", f"Webhook ({hook_type}) 被拒绝：{data.get('errmsg') or data}", provider="notify")
+                        return False
+                    if hook_type == "feishu" and (data.get("code", 0) != 0 or data.get("StatusCode", 0) != 0):
+                        emit("danger", f"Webhook (feishu) 被拒绝：{data.get('msg') or data.get('StatusMessage') or data}", provider="notify")
+                        return False
             emit("success", f"Webhook ({hook_type}) 已发送：{subject}", provider="notify")
             return True
         emit("danger", f"Webhook 发送失败 (HTTP {resp.status_code})：{resp.text[:160]}", provider="notify")

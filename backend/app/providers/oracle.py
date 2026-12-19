@@ -84,7 +84,7 @@ class OracleProvider(BaseProvider):
             {"key": "display_name_prefix", "label": "实例名前缀", "type": "text", "default": "grab"},
             {"key": "protected_instance_ids", "label": "保护实例 OCID（熔断时不停，逗号分隔）", "type": "text"},
             {"key": "jitter_sec", "label": "随机抖动上限（秒，打散机器节奏）", "type": "number", "default": 30},
-            {"key": "rest_probability", "label": "长休概率（0~1，每轮额外休 15~45 分钟）", "type": "number", "default": 0.05},
+            {"key": "rest_probability", "label": "长休概率（0~1，每轮额外休约 10 分钟防风控）", "type": "number", "default": 0.05},
         ]
 
     @staticmethod

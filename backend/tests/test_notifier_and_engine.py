@@ -141,3 +141,68 @@ def test_event_bus_cross_thread_broadcast(temp_db):
             events.bus.set_loop(None)
 
     asyncio.run(_run())
+
+
+def test_oracle_random_rest_short_duration_and_copy(temp_db, monkeypatch):
+    from datetime import datetime
+
+    from app.providers.oracle import OracleProvider
+
+    db = temp_db()
+    try:
+        t = Task(name="oci-rest", provider="oracle", enabled=True, config={"shape": "A1:2:12", "rest_probability": 1.0})
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+        tid = t.id
+    finally:
+        db.close()
+
+    monkeypatch.setattr(OracleProvider, "attempt", lambda self, task, account, creds: AttemptResult(ok=True, in_stock=False, message="无可用主机"))
+    r1 = engine_mod.run_task_once(tid, force=False)
+    assert r1["status"] == "no_stock"
+
+    db = temp_db()
+    try:
+        t = db.query(Task).filter(Task.id == tid).first()
+        assert t.cooldown_until is not None
+        delta = (t.cooldown_until - datetime.now()).total_seconds()
+        assert 450 <= delta <= 730
+    finally:
+        db.close()
+
+    r2 = engine_mod.run_task_once(tid, force=False)
+    assert r2["status"] == "skipped:cooldown"
+    assert r2["kind"] == "rest"
+    assert "随机长休中" in r2["message"]
+    assert "限流冷却中" not in r2["message"]
+
+
+def test_dingtalk_webhook_error_detection_and_signing(temp_db, monkeypatch):
+    db = temp_db()
+    try:
+        db.query(Setting).filter(Setting.key == "notify_channels").first().value = {
+            "telegram": {"enabled": False},
+            "bark": {"enabled": False},
+            "webhook": {"enabled": True, "url": "https://oapi.dingtalk.com/robot/send?access_token=abc", "secret": "SECtest", "type": "dingtalk"},
+        }
+        db.commit()
+    finally:
+        db.close()
+
+    seen_urls: list[str] = []
+
+    def fake_reject(url, content=None, headers=None, timeout=15):
+        seen_urls.append(url)
+        return SimpleNamespace(status_code=200, text='{"errcode":310000}', json=lambda: {"errcode": 310000, "errmsg": "keywords not in content"})
+
+    monkeypatch.setattr(notifier.httpx, "post", fake_reject)
+    assert notifier.send_webhook("测试", "内容") is False
+    assert "timestamp=" in seen_urls[0] and "sign=" in seen_urls[0]
+
+    def fake_ok(url, content=None, headers=None, timeout=15):
+        return SimpleNamespace(status_code=200, text='{"errcode":0}', json=lambda: {"errcode": 0, "errmsg": "ok"})
+
+    monkeypatch.setattr(notifier.httpx, "post", fake_ok)
+    assert notifier.send_webhook("云猎哨兵", "测试内容") is True
+
