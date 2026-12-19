@@ -63,6 +63,7 @@ _status: dict = {
     "backoff_until": None,     # datetime，退避截止时间
 }
 _last_emitted_status: str | None = None  # 仅在状态实质变化时 emit，避免刷屏
+_session_logged = False  # 「长连接已建立」只记录一次，避免断连重连反复刷屏
 
 
 def _status_emit(status: str, message: str) -> None:
@@ -347,7 +348,7 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     长连接策略：只在首次、配置变化、连接断开或超过 SESSION_MAX_AGE 时重新 LOGIN，
     其余轮次复用同一连接，从根本上避免 163/QQ 的「短时间重复登录」限流。
     """
-    global _consecutive_login_failures
+    global _consecutive_login_failures, _session_logged
     now = time.monotonic()
     conn = _session.get("conn")
 
@@ -366,7 +367,6 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     def _factory():
         return imaplib.IMAP4_SSL(host, port, timeout=30) if use_ssl else imaplib.IMAP4(host, port, timeout=30)
 
-    was_error = _last_emitted_status == "error"  # 是否从断连中恢复
     new_conn = _login(_factory, user, password)  # 单次登录，失败即抛
     _session["conn"] = new_conn
     _session["key"] = key
@@ -374,9 +374,11 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     _session["connected_at"] = now
     _session["retry_after"] = 0.0
     _consecutive_login_failures = 0  # 重连成功，清零失败计数
-    # 从断连恢复时用 info 明确告知，形成「断开→恢复」闭环；首次建立也记一条。
-    prefix = "邮箱长连接已恢复" if was_error else "邮箱长连接已建立"
-    emit("info", f"{prefix}（{host}），后续用 NOOP 保活，不再每分钟登录", provider="mailwatch")
+    # 连接建立/恢复只写事件流一次（进程内首次），后续 163 空闲断连重连不再刷屏。
+    # 状态卡（get_status）始终反映最新连接状态，面板随时可看，不依赖事件流。
+    if not _session_logged:
+        emit("info", f"邮箱长连接已建立（{host}），后续用 NOOP 保活，不再每分钟登录", provider="mailwatch")
+        _session_logged = True
     return new_conn
 
 
@@ -437,7 +439,7 @@ def _check_mail_unlocked() -> dict:
             seen.update(ids)
             _status.update(last_status="ok", last_success=datetime.now(),
                            last_message=f"已建立邮件基线（{len(ids)} 封），历史邮件不触发", scanned=0)
-            _status_emit("ok", _status["last_message"])
+            # 基线信息只更新状态卡，不写事件流——每次断连重连都会重建基线，emit 会刷屏。
             return {"status": "ok", "scanned": 0, "baseline": True}
 
         scanned = 0
@@ -509,5 +511,8 @@ def _check_mail_unlocked() -> dict:
                     f"{backoff_sec // 60} 分钟后重试）：{raw[:160]}")
         _status.update(last_status="error", last_message=fail_msg,
                        backoff_until=datetime.now() + timedelta(seconds=backoff_sec))
-        _status_emit("error", fail_msg)
+        # 空闲断连（Connection reset）是 163 长连接的日常，会自动重连，只更新状态卡即可，
+        # 不写事件流；仅当连续失败 ≥3 次（真连不上）才 emit，避免每 4 分钟刷屏。
+        if not idle_disconnect or _consecutive_login_failures >= 3:
+            _status_emit("error", fail_msg)
         return {"status": "error", "error": raw[:200], "backoff_rounds": skip_rounds}

@@ -1040,10 +1040,13 @@ class OracleProvider(BaseProvider):
         # 不匹配会把数据全滤掉，表现为"费用正常但流量永远 0"。改为宽松查询，
         # 在代码里按 SKU 关键词识别出站流量，更可控且便于诊断。
         tenant = self._tenant_ocid(credentials)
+        # group_by 字段必须与诊断「流量原始行」一致（4 字段，不含 region）：
+        # 实测加 region 维度会让 OCI 返回 400 InvalidParameter，
+        # 且 region+skuName 组合会把同一流量拆成多行导致重复计数。
         try:
             resp = self._usage_request(
                 usage, tenant, "USAGE",
-                ["service", "region", "skuName", "unit", "currency"],
+                ["service", "skuName", "unit", "currency"],
             )
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
@@ -1068,7 +1071,8 @@ class OracleProvider(BaseProvider):
             if any(k in sku_l for k in INBOUND_KEYS):
                 continue
             service = getattr(item, "service", "") or ""
-            region = getattr(item, "region", "") or ""
+            # 不按 region 分组（加了会 400），改用 service 作为分组维度展示
+            region = getattr(item, "region", "") or service or "全部"
             unit = (getattr(item, "unit", "") or "").lower()
             qty = getattr(item, "computed_quantity", None)
             if qty is None:
