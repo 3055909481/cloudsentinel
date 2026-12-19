@@ -746,11 +746,17 @@ class OracleProvider(BaseProvider):
         from oci.usage_api.models import RequestSummarizedUsagesDetails
 
         now = datetime.now(timezone.utc)
+        # OCI Usage API 对时间精度有严格要求（按 granularity）：
+        #   MONTHLY → 月初 00:00:00；DAILY → 任意天 00:00:00；HOURLY → 整点。
+        # 传带时分秒/微秒的时刻会报 400 "Passed UTC date does not have the right precision"。
+        # start 用本月 1 号 00:00:00；end 用「明天」00:00:00（endTime 是 exclusive，
+        # 这样才覆盖今天全天）。不能用 now，也不能用今天 00:00:00（会漏今天）。
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         kwargs = dict(
             tenant_id=tenant_ocid,
             time_usage_started=start,
-            time_usage_ended=now,
+            time_usage_ended=end,
             # TOTAL 虽在 SDK 枚举里，但服务端未实现，传了会报 400 Unknown Granularity。
             # DAILY 按天返回多条，费用由调用方逐条累加，等价于月总额，且最稳。
             granularity="DAILY",
