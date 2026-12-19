@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from typing import Type
 
+from .bandwagon import BandwagonProvider
 from .base import BaseProvider
 from .dmit import DMITProvider
+from .hetzner_auction import HetznerAuctionProvider
 from .oracle import OracleProvider
 from .wap import WAPProvider
 from .whmcs import WHMCSProvider
@@ -12,7 +14,9 @@ from .whmcs import WHMCSProvider
 _REGISTRY: dict[str, Type[BaseProvider]] = {
     OracleProvider.type: OracleProvider,
     DMITProvider.type: DMITProvider,
+    BandwagonProvider.type: BandwagonProvider,
     WAPProvider.type: WAPProvider,
+    HetznerAuctionProvider.type: HetznerAuctionProvider,
     WHMCSProvider.type: WHMCSProvider,
 }
 

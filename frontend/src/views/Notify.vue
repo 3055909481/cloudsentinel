@@ -41,6 +41,59 @@
         <div class="hint" style="margin-top: 10px">命中条件三重校验：① 发件人域名在白名单 ② 主题/正文含熔断关键词 ③ 若填了暗号则必须含暗号。把暗号写进 OCI 预算名称（如 guard-x7k9p2），告警邮件会带上，别人伪造邮件也触发不了。熔断关键词在「设置」页配置。</div>
       </div>
     </div>
+
+    <div class="card" style="margin-top: 18px">
+      <div class="row between wrap gap" style="margin-bottom: 14px">
+        <div>
+          <h3 class="section-title" style="margin:0">秒级推送渠道（Telegram / Bark / Webhook）</h3>
+          <div class="hint" style="margin-top:4px">抢特价机往往几十秒内售罄，建议至少开启 Telegram 或 Bark，补货通知将附带一键直达链接。</div>
+        </div>
+        <button class="primary" @click="saveChannels">保存推送渠道</button>
+      </div>
+
+      <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+        <div class="card" style="background: var(--panel-2); padding: 14px">
+          <div class="row between" style="margin-bottom: 10px">
+            <b>Telegram Bot</b>
+            <label class="switch" style="margin:0"><input type="checkbox" v-model="channels.telegram.enabled" /><span>启用</span></label>
+          </div>
+          <div class="field"><label>Bot Token</label><input type="password" v-model="channels.telegram.bot_token" placeholder="123456:ABC-DEF..." /></div>
+          <div class="field"><label>Chat ID</label><input v-model="channels.telegram.chat_id" placeholder="-1001234567890" /></div>
+          <div class="field"><label>API Base（可选，反代地址）</label><input v-model="channels.telegram.api_base" placeholder="https://api.telegram.org" /></div>
+          <button @click="testChannel('telegram')">测试 TG</button>
+        </div>
+
+        <div class="card" style="background: var(--panel-2); padding: 14px">
+          <div class="row between" style="margin-bottom: 10px">
+            <b>Bark（iOS 强提醒）</b>
+            <label class="switch" style="margin:0"><input type="checkbox" v-model="channels.bark.enabled" /><span>启用</span></label>
+          </div>
+          <div class="field"><label>推送 URL</label><input v-model="channels.bark.url" placeholder="https://api.day.app/YOUR_KEY" /></div>
+          <div class="field"><label>铃声</label><input v-model="channels.bark.sound" placeholder="alarm" /></div>
+          <div class="field"><label>分组</label><input v-model="channels.bark.group" placeholder="CloudSentinel" /></div>
+          <button @click="testChannel('bark')">测试 Bark</button>
+        </div>
+
+        <div class="card" style="background: var(--panel-2); padding: 14px">
+          <div class="row between" style="margin-bottom: 10px">
+            <b>Webhook（飞书 / 钉钉 / 企业微信 / 通用）</b>
+            <label class="switch" style="margin:0"><input type="checkbox" v-model="channels.webhook.enabled" /><span>启用</span></label>
+          </div>
+          <div class="field">
+            <label>类型</label>
+            <select v-model="channels.webhook.type">
+              <option value="generic">通用 JSON</option>
+              <option value="feishu">飞书机器人</option>
+              <option value="dingtalk">钉钉机器人</option>
+              <option value="wecom">企业微信机器人</option>
+            </select>
+          </div>
+          <div class="field"><label>Webhook URL</label><input v-model="channels.webhook.url" placeholder="https://..." /></div>
+          <div class="field"><label>签名密钥（通用模式可选）</label><input type="password" v-model="channels.webhook.secret" /></div>
+          <button @click="testChannel('webhook')">测试 Webhook</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -52,6 +105,11 @@ const emit = defineEmits(['toast'])
 const smtp = ref({ host: '', port: 465, user: '', password: '', use_ssl: true })
 const imap = ref({ host: '', port: 993, user: '', password: '', use_ssl: true, lookback_days: 1, sender_domains: 'oracle.com, oraclecloud.com', trigger_token: '' })
 const receiver = ref('')
+const channels = ref({
+  telegram: { enabled: false, bot_token: '', chat_id: '', api_base: 'https://api.telegram.org' },
+  bark: { enabled: false, url: '', sound: 'alarm', group: 'CloudSentinel' },
+  webhook: { enabled: false, url: '', secret: '', type: 'generic' },
+})
 
 async function load() {
   try {
@@ -67,6 +125,15 @@ async function load() {
       sender_domains: Array.isArray(domains) ? domains.join(', ') : (domains || 'oracle.com, oraclecloud.com'),
       trigger_token: i.trigger_token || ''
     }
+    const chRaw = await api.getSetting('notify_channels') || {}
+    const ch = (chRaw && typeof chRaw.value === 'object') ? chRaw.value : chRaw
+    if (ch && typeof ch === 'object') {
+      channels.value = {
+        telegram: { ...channels.value.telegram, ...(ch.telegram || {}) },
+        bark: { ...channels.value.bark, ...(ch.bark || {}) },
+        webhook: { ...channels.value.webhook, ...(ch.webhook || {}) },
+      }
+    }
   } catch (e) { emit('toast', e.message) }
 }
 async function save() {
@@ -79,8 +146,20 @@ async function save() {
 async function saveImap() {
   try { await api.setSetting('imap_config', { ...imap.value }); emit('toast', '监控配置已保存') } catch (e) { emit('toast', e.message) }
 }
+async function saveChannels() {
+  try {
+    await api.setSetting('notify_channels', { value: JSON.parse(JSON.stringify(channels.value)) })
+    emit('toast', '推送渠道已保存')
+  } catch (e) { emit('toast', e.message) }
+}
 async function sendTest() {
-  try { const r = await api.testEmail(); emit('toast', r.ok ? '测试邮件已发送' : '发送失败，请检查配置') } catch (e) { emit('toast', e.message) }
+  try { const r = await api.testEmail('email'); emit('toast', r.ok ? '测试邮件已发送' : '发送失败，请检查配置') } catch (e) { emit('toast', e.message) }
+}
+async function testChannel(ch) {
+  try {
+    const r = await api.testEmail(ch)
+    emit('toast', r.ok ? `${ch} 测试通知已发送` : `${ch} 发送失败，请检查配置与事件日志`)
+  } catch (e) { emit('toast', e.message) }
 }
 onMounted(load)
 </script>

@@ -470,16 +470,34 @@ curl http://127.0.0.1:8899/api/health
 
 ### 8.1 升级
 
+用 GHCR 现成镜像部署（推荐）时，compose 用 `:latest`，拉新镜像后**旧版本会变成 `<none>` 悬空镜像留在磁盘上，不会自动删除**。每个镜像含 Chromium，约 600MB~1GB，多次升级会累积占满磁盘。所以升级命令末尾带一步清理：
+
 ```bash
-cd /opt/oracle
+cd /mnt/sda4/Configs/cloudsentinel
 
-# 拉取最新代码（git 方式）
-git pull
+# 1. 拉最新镜像 + 重启（数据卷 ./data 不变，配置不丢）
+docker compose pull && docker compose up -d
 
-# 重新构建并启动（数据卷保持不变，不会丢配置）
-docker compose up -d --build
+# 2. 清理被新版本替换下来的悬空旧镜像（只删 <none>，不动正在用的 latest）
+docker image prune -f
 
-# 如果是上传方式，覆盖 backend/ 和 frontend/ 源码后同样执行上面命令
+# 3. 早期用固定版本 tag 部署时留下的旧版本（如 1.1.0 / 1.2.0）不会被 prune 删除，
+#    需显式删除；先确认没有容器在用它们，再删：
+docker ps -a --format '{{.Names}} {{.Image}}'
+docker rmi ghcr.io/3055909481/cloudsentinel:1.1.0 ghcr.io/3055909481/cloudsentinel:1.2.0
+```
+
+如果你的 compose 是本地构建方式（`build: .`），第 1 步改成 `docker compose up -d --build`，第 2 步再加一条 `docker builder prune -f` 清理构建缓存。
+
+> 重要：`docker image prune -f` 只删**无标签的悬空镜像（`<none>`）**，带 tag 的旧版本（如 `:1.2.4`）即使没被容器使用也会一直留着，必须手动 `docker rmi` 删。升级残留的磁盘占用往往是这两部分之和。
+
+> `docker image prune -f` 只删除**没有被任何容器引用的悬空镜像**，不会影响当前运行的容器和 `latest` 镜像，也不会碰 `./data` 里的配置/数据库，可放心执行。若想更彻底清理所有未使用镜像/网络，用 `docker system prune -f`（同样不删正在使用的镜像和具名卷）。
+
+**查看当前镜像占用**（确认是不是旧镜像堆积）：
+
+```bash
+docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | sort
+docker system df          # 总占用：镜像 / 容器 / 数据卷 / 构建缓存
 ```
 
 ### 8.2 备份

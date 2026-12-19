@@ -45,14 +45,11 @@ def reset():
 
 
 @router.post("/test-email")
-def test_email():
+def test_email(channel: str | None = None):
+    """测试通知渠道：不传 channel 测试全部已启用渠道，也可指定 email/telegram/bark/webhook。"""
     from .. import notifier
 
-    sent = notifier.notify(
-        "云猎哨兵 · 测试邮件",
-        "这是一封测试邮件。如果你收到，说明邮件通知通道配置正确。",
-    )
-    return {"ok": sent}
+    return notifier.test_notifications(channel)
 
 
 @router.get("/mail-status")

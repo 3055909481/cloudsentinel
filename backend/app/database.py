@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import DB_PATH
@@ -13,6 +13,18 @@ engine = create_engine(
     connect_args={"check_same_thread": False},
     pool_pre_ping=True,
 )
+
+
+@event.listens_for(engine, "connect")
+def _set_sqlite_pragma(dbapi_conn, _connection_record) -> None:
+    """启用 WAL 模式与忙等待超时，降低多线程调度并发写入时的锁冲突。"""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
@@ -78,6 +90,13 @@ def _seed_defaults() -> None:
                 "费用警告",
             ],
             "notify_email": "",
+            "notify_channels": {
+                "telegram": {"enabled": False, "bot_token": "", "chat_id": "", "api_base": "https://api.telegram.org"},
+                "bark": {"enabled": False, "url": "", "sound": "alarm", "group": "CloudSentinel"},
+                "webhook": {"enabled": False, "url": "", "secret": "", "type": "generic"},
+            },
+            "intel_rss_feeds": [],
+            "intel_hook_token": "",
             "imap_config": {},
             "smtp_config": {},
             "arm_allow_high_spec": False,

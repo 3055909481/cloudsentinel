@@ -25,6 +25,9 @@ JOB_PREFIX = "grab:"
 BUDGET_JOB = "system:budget"
 MAIL_JOB = "system:mail"
 CLOUD_JOB = "system:cloud"
+CLEANUP_JOB = "system:cleanup"
+INTEL_JOB = "system:intel"
+_job_base_intervals: dict[str, int] = {}
 
 
 def _setting_int(db: Session, key: str, default: int) -> int:
@@ -200,11 +203,24 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
             task.last_error = ""
             task.consecutive_rate_limits = 0
             result.update(status="no_stock", message=attempt.message or "当前无可用容量")
+            if task.provider != "oracle":
+                _set_stock_state(task.id, in_stock=False)
             # 手动执行也要在事件日志留痕；自动轮询的无货不刷屏
             if force:
                 emit("info", f"任务「{task.name}」手动执行：{result['message']}",
                      provider=task.provider, task_id=task.id,
                      data={"status": "no_stock", "detail": result["detail"]})
+            elif task.provider == "oracle":
+                # 实现 rest_probability：按概率进入随机长休（15~45 分钟），打散抢机节奏
+                try:
+                    rest_prob = float((task.config or {}).get("rest_probability") or 0)
+                except (TypeError, ValueError):
+                    rest_prob = 0.0
+                if 0 < rest_prob <= 1 and random.random() < rest_prob:
+                    rest_sec = random.randint(900, 2700)
+                    task.cooldown_until = datetime.now() + timedelta(seconds=rest_sec)
+                    emit("info", f"任务「{task.name}」触发随机长休，冷却 {rest_sec // 60} 分钟",
+                         provider=task.provider, task_id=task.id)
         else:
             task.errors += 1
             task.status = "error"
@@ -260,54 +276,112 @@ def run_task_once(task_id: int, force: bool = False) -> dict:
     return result
 
 
-def notifier_win(task: Task, provider, result, account) -> None:
-    from . import notifier
+def _get_stock_state(task_id: int) -> dict:
+    db = SessionLocal()
+    try:
+        row = db.query(Setting).filter(Setting.key == f"stock_state:{task_id}").first()
+        if row and isinstance(row.value, dict):
+            return {"in_stock": bool(row.value.get("in_stock")), "last_notified_at": float(row.value.get("last_notified_at") or 0.0)}
+        return {"in_stock": False, "last_notified_at": 0.0}
+    finally:
+        db.close()
 
-    notifier.notify(
-        f"抢到了！{task.name}",
-        f"Provider：{provider.label}\n详情：{result.message}\n时间：{datetime.now()}",
-    )
 
-
-def notifier_stock(task: Task, result) -> None:
-    """补货有货通知，带任务级冷却（cooldown_sec，默认 86400 秒）。
-
-    同一任务在冷却期内重复检测到有货时只写事件、不发邮件，避免邮件轰炸。
-    「立即检查」手动触发也应尊重冷却——真要强制通知，可到任务页先清空冷却。
-    """
-    from . import notifier
-
-    cooldown = int((task.config or {}).get("cooldown_sec", 86400) or 0)
-    key = f"stock_notify_at:{task.id}"
+def _set_stock_state(task_id: int, *, in_stock: bool, last_notified_at: float | None = None) -> None:
+    key = f"stock_state:{task_id}"
     db = SessionLocal()
     try:
         row = db.query(Setting).filter(Setting.key == key).first()
-        now_ts = time.time()
-        last = 0.0
-        if row and row.value:
-            val = row.value.get("value") if isinstance(row.value, dict) else row.value
+        prev_ts = 0.0
+        if row and isinstance(row.value, dict):
             try:
-                last = float(val)
+                prev_ts = float(row.value.get("last_notified_at") or 0.0)
             except (TypeError, ValueError):
-                last = 0.0
-        remain = cooldown - (now_ts - last)
-        if cooldown > 0 and remain > 0:
-            emit("info", f"任务「{task.name}」有货通知冷却中，{int(remain)} 秒后才会再次提醒",
-                 provider=task.provider, task_id=task.id)
-            return
-        # 冷却已过，发通知并记录时间
-        dbvalue = {"value": now_ts}
+                prev_ts = 0.0
+        payload = {"in_stock": in_stock, "last_notified_at": last_notified_at if last_notified_at is not None else prev_ts}
         if row is None:
-            db.add(Setting(key=key, value=dbvalue))
+            db.add(Setting(key=key, value=payload))
         else:
-            row.value = dbvalue
+            row.value = payload
         db.commit()
     finally:
         db.close()
 
+
+def notifier_win(task: Task, provider, result, account) -> None:
+    from . import notifier
+
+    detail = result.detail or {}
+    action_url = detail.get("invoice_url") or detail.get("cart_url") or detail.get("action_url") or ""
+    body = f"Provider：{provider.label}\n详情：{result.message}\n时间：{datetime.now()}"
+    if action_url:
+        body += f"\n链接：{action_url}"
+    notifier.notify(
+        f"抢到了！{task.name}",
+        body,
+        url=action_url,
+        meta={"task_id": task.id, "provider": task.provider, "event": "won"},
+    )
+
+
+def notifier_stock(task: Task, result) -> None:
+    """补货有货通知：默认边沿触发（缺货→有货立即推送），兼容固定冷却模式。
+
+    edge 模式：
+      - 当上一次状态为缺货，本次转为有货时立即推送（仅保留 60 秒防抖），
+        避免错过同一天的第二轮补货。
+      - 若持续有货，则回退到 cooldown_sec（默认 86400 秒）防止刷屏。
+    cooldown 模式：
+      - 始终按 cooldown_sec 冷却。
+    """
+    from . import notifier
+
+    cfg = task.config or {}
+    notify_mode = str(cfg.get("notify_mode") or "edge").lower()
+    cooldown = int(cfg.get("cooldown_sec", 86400) or 0)
+    state = _get_stock_state(task.id)
+    now_ts = time.time()
+    was_in_stock = state["in_stock"]
+    last = state["last_notified_at"]
+
+    # 兼容旧键 stock_notify_at:{task.id}
+    if last <= 0.0:
+        db = SessionLocal()
+        try:
+            row = db.query(Setting).filter(Setting.key == f"stock_notify_at:{task.id}").first()
+            if row and row.value:
+                val = row.value.get("value") if isinstance(row.value, dict) else row.value
+                try:
+                    last = float(val)
+                except (TypeError, ValueError):
+                    last = 0.0
+        finally:
+            db.close()
+
+    if notify_mode == "edge" and not was_in_stock:
+        # 边沿触发：仅 60 秒防抖，避免短时抖动重复推
+        effective_cooldown = 60
+    else:
+        effective_cooldown = cooldown
+
+    remain = effective_cooldown - (now_ts - last)
+    if effective_cooldown > 0 and remain > 0:
+        _set_stock_state(task.id, in_stock=True, last_notified_at=last)
+        emit("info", f"任务「{task.name}」有货通知冷却中，{int(remain)} 秒后才会再次提醒",
+             provider=task.provider, task_id=task.id)
+        return
+
+    _set_stock_state(task.id, in_stock=True, last_notified_at=now_ts)
+    detail = result.detail or {}
+    action_url = detail.get("action_url") or detail.get("final_url") or cfg.get("url") or ""
+    body = f"{result.message}\n时间：{datetime.now()}"
+    if action_url:
+        body += f"\n直达链接：{action_url}"
     notifier.notify(
         f"有货提醒：{task.name}",
-        f"{result.message}\n时间：{datetime.now()}",
+        body,
+        url=action_url,
+        meta={"task_id": task.id, "provider": task.provider, "event": "in_stock"},
     )
 
 
@@ -431,6 +505,24 @@ def refresh_cloud_job() -> None:
     cloudstate.refresh_cache()
 
 
+def cleanup_old_records_job() -> None:
+    """每日清理 30 天前的历史执行记录与事件日志，防止 SQLite 体积无限膨胀。"""
+    from .models import Event
+
+    cutoff = datetime.now() - timedelta(days=30)
+    db = SessionLocal()
+    try:
+        runs_deleted = db.query(TaskRun).filter(TaskRun.ts < cutoff).delete(synchronize_session=False)
+        events_deleted = db.query(Event).filter(Event.ts < cutoff).delete(synchronize_session=False)
+        db.commit()
+        if runs_deleted or events_deleted:
+            emit("info", f"定期清理完成：移除 {runs_deleted} 条历史执行记录、{events_deleted} 条旧事件", provider="system")
+    except Exception as exc:  # noqa: BLE001
+        emit("warning", f"定期清理失败：{str(exc)[:150]}", provider="system")
+    finally:
+        db.close()
+
+
 def sync_jobs() -> None:
     """根据数据库中任务配置，增删调度器 job。"""
     if _scheduler is None:
@@ -439,29 +531,41 @@ def sync_jobs() -> None:
     try:
         desired = {JOB_PREFIX + str(t.id): t for t in db.query(Task).all()}
         current = {j.id for j in _scheduler.get_jobs()}
-        for job_id, job in ((j.id, j) for j in _scheduler.get_jobs()):
+        for job_id in list(current):
             if job_id.startswith(JOB_PREFIX) and job_id not in desired:
                 _scheduler.remove_job(job_id)
+                _job_base_intervals.pop(job_id, None)
         for job_id, task in desired.items():
+            # 已停用任务从调度器移除，避免无意义空转写入 skipped:disabled 记录
+            if not task.enabled:
+                if job_id in current:
+                    _scheduler.remove_job(job_id)
+                _job_base_intervals.pop(job_id, None)
+                continue
             # Oracle 任务间隔下限 120 秒（社区实测安全下限），并叠加随机抖动
-            interval = max(5, task.interval_sec or 60)
+            base_interval = max(5, task.interval_sec or 60)
             if task.provider == "oracle":
-                interval = max(120, interval)
+                base_interval = max(120, base_interval)
                 jitter = min(300, int((task.config or {}).get("jitter_sec", 30) or 0))
-                interval += random.randint(0, jitter)
-            if job_id in current:
-                _scheduler.reschedule_job(job_id, trigger="interval", seconds=interval)
+                interval = base_interval + random.randint(0, jitter)
             else:
-                if task.enabled:
-                    _scheduler.add_job(
-                        run_task_once,
-                        trigger="interval",
-                        seconds=interval,
-                        args=[task.id],
-                        id=job_id,
-                        replace_existing=True,
-                        next_run_time=datetime.now(),
-                    )
+                interval = base_interval
+            if job_id in current:
+                # 仅在基础间隔发生变化时才重排，避免增删改其他任务时重置无关任务的计时
+                if _job_base_intervals.get(job_id) != base_interval:
+                    _scheduler.reschedule_job(job_id, trigger="interval", seconds=interval)
+                    _job_base_intervals[job_id] = base_interval
+            else:
+                _scheduler.add_job(
+                    run_task_once,
+                    trigger="interval",
+                    seconds=interval,
+                    args=[task.id],
+                    id=job_id,
+                    replace_existing=True,
+                    next_run_time=datetime.now(),
+                )
+                _job_base_intervals[job_id] = base_interval
     finally:
         db.close()
 
@@ -494,6 +598,18 @@ def start() -> None:
     _scheduler.add_job(
         refresh_cloud_job, "interval", seconds=cloud_interval, id=CLOUD_JOB,
         next_run_time=datetime.now() + timedelta(seconds=30),
+    )
+    # 历史记录清理：每天执行一次，保留最近 30 天
+    _scheduler.add_job(
+        cleanup_old_records_job, "interval", seconds=86400, id=CLEANUP_JOB,
+        next_run_time=datetime.now() + timedelta(minutes=10),
+    )
+    # 外部情报 RSS 轮询：每 3 分钟检查一次（未配置订阅时零开销跳过）
+    from . import intel
+
+    _scheduler.add_job(
+        intel.check_rss_feeds, "interval", seconds=180, id=INTEL_JOB,
+        next_run_time=datetime.now() + timedelta(seconds=60),
     )
     sync_jobs()
     _scheduler.start()

@@ -50,8 +50,26 @@ def _set_setting(key: str, value) -> None:
         db.close()
 
 
+def _hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"pbkdf2${salt}${dk.hex()}"
+
+
+def _is_hashed_password(value: str) -> bool:
+    return isinstance(value, str) and value.startswith("pbkdf2$") and value.count("$") == 2
+
+
+def _check_password_match(plain: str, stored: str) -> bool:
+    if _is_hashed_password(stored):
+        _, salt, expected_hex = stored.split("$", 2)
+        dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("utf-8"), 100_000)
+        return secrets.compare_digest(dk.hex(), expected_hex)
+    return secrets.compare_digest(str(plain), str(stored))
+
+
 def get_password() -> str:
-    # 1. 数据库（页面改密）
+    # 1. 数据库（页面改密，可能是哈希或旧版明文）
     stored = _setting("admin_password")
     if isinstance(stored, str) and stored:
         return stored
@@ -68,7 +86,9 @@ def get_password() -> str:
             return pw
     pw = secrets.token_urlsafe(12)
     pw_file.write_text(pw + "\n", encoding="utf-8")
-    emit("warning", f"面板未设置密码，已自动生成初始密码：{pw}（请妥善保存，登录后可在设置中修改）", provider="auth")
+    # 仅打印到容器标准输出，绝不把明文初始密码写入 events 数据库
+    print(f"[CloudSentinel] 面板未设置密码，已自动生成初始密码：{pw}（请查看 data/panel_password.txt，登录后尽快修改）", flush=True)
+    emit("warning", "面板未设置密码，已自动生成初始密码并写入 data/panel_password.txt（请查看容器日志或该文件）", provider="auth")
     return pw
 
 
@@ -82,7 +102,7 @@ def _signing_key() -> str:
 
 
 def verify_password(password: str) -> bool:
-    return secrets.compare_digest(str(password), get_password())
+    return _check_password_match(str(password), get_password())
 
 
 def create_token() -> str:
@@ -112,7 +132,7 @@ def change_password(old: str, new: str) -> bool:
         return False
     if not new or len(new) < 6:
         raise ValueError("新密码至少 6 位")
-    _set_setting("admin_password", new)
+    _set_setting("admin_password", _hash_password(new))
     emit("warning", "面板密码已修改，所有设备需重新登录", provider="auth")
     return True
 

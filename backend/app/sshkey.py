@@ -32,16 +32,16 @@ def generate_keypair() -> tuple[str, str]:
 
 
 def fingerprint(public_key: str) -> str:
-    """计算 SSH 公钥的 SHA256 指纹（base64，去掉 =  padding）。"""
-    try:
-        key = serialization.load_ssh_public_key(public_key.encode("utf-8"))
-        raw = key.public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-        return "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
-    except Exception:  # noqa: BLE001 非法公钥回退到文本哈希
-        return "SHA256:" + hashlib.sha256((public_key or "").encode()).hexdigest()[:43]
+    """计算 SSH 公钥的标准 SHA256 指纹（兼容 Ed25519 / RSA / ECDSA / SK）。"""
+    text = (public_key or "").strip()
+    parts = text.split()
+    if len(parts) >= 2:
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+            return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        except Exception:  # noqa: BLE001
+            pass
+    return "SHA256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:43]
 
 
 def extract_public_keys(raw: str) -> list[str]:

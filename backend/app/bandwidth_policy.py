@@ -38,7 +38,12 @@ def get_policy(db) -> dict:
     row = db.query(Setting).filter(Setting.key == "bandwidth_policy").first()
     if not row or not row.value:
         return DEFAULT_POLICY
-    val = row.value.get("value") if isinstance(row.value, dict) else row.value
+    if isinstance(row.value, dict) and "levels" in row.value:
+        val = row.value
+    elif isinstance(row.value, dict) and "value" in row.value:
+        val = row.value.get("value")
+    else:
+        val = row.value
     if not isinstance(val, dict) or "levels" not in val:
         return DEFAULT_POLICY
     levels = []
@@ -76,13 +81,9 @@ def set_policy(db, levels: list[dict]) -> dict:
 
 
 def dry_run(db) -> bool:
-    row = db.query(Setting).filter(Setting.key == "dry_run").first()
-    if not row or row.value is None:
-        return False
-    val = row.value.get("value") if isinstance(row.value, dict) else row.value
-    if isinstance(val, bool):
-        return val
-    return str(val).lower() in ("true", "1", "yes", "on")
+    from .breaker import is_dry_run
+
+    return is_dry_run(db)
 
 
 def evaluate(pct: float, used_gb: float, quota_gb: float, bw: dict) -> dict:
@@ -141,8 +142,10 @@ def evaluate(pct: float, used_gb: float, quota_gb: float, bw: dict) -> dict:
                 creds = decrypt_json(acc.credentials)
                 if not creds.get("private_key"):
                     continue
-                r = op.cut_network(creds)
-                saved_all.extend(r.get("saved", []))
+                r = op.cut_network(creds, account_id=acc.id)
+                for item in r.get("saved", []):
+                    item["account_id"] = acc.id
+                    saved_all.append(item)
                 if r.get("errors"):
                     emit("danger", f"断网部分失败 {acc.name}：{r['errors'][:2]}", provider="bandwidth")
             # 保存恢复信息
@@ -180,23 +183,44 @@ def restore_network_if_new_month(force: bool = False) -> dict:
         saved = val.get("saved", [])
         if not saved:
             return {"ok": True, "skipped": "empty"}
-        # 按账号分组恢复（saved 里暂未记 account_id，用默认凭证逐个尝试）
         from .providers.oracle import OracleProvider
         op = OracleProvider()
         accounts = db.query(Account).filter(Account.provider == "oracle", Account.enabled.is_(True)).all()
+        acc_by_id = {acc.id: acc for acc in accounts}
+        by_account: dict[int | None, list[dict]] = {}
+        for item in saved:
+            aid = item.get("account_id")
+            by_account.setdefault(aid, []).append(item)
+
         restored = []
         errors = []
-        for acc in accounts:
-            creds = decrypt_json(acc.credentials)
-            if not creds.get("private_key"):
+        restored_pip_ids: set[str] = set()
+
+        for aid, items in by_account.items():
+            target_accs = [acc_by_id[aid]] if aid in acc_by_id else (accounts if aid is None else [])
+            if not target_accs:
+                errors.append({"account_id": aid, "error": "对应 Oracle 账号不存在或已停用"})
                 continue
-            r = op.restore_network(creds, saved)
-            restored.extend(r.get("restored", []))
-            errors.extend(r.get("errors", []))
-        row.value = {"month": month, "saved": []}
+            for acc in target_accs:
+                creds = decrypt_json(acc.credentials)
+                if not creds.get("private_key"):
+                    continue
+                pending = [it for it in items if it.get("private_ip_id") not in restored_pip_ids]
+                if not pending:
+                    break
+                r = op.restore_network(creds, pending)
+                restored.extend(r.get("restored", []))
+                errors.extend(r.get("errors", []))
+                restored_pip_ids.update(r.get("restored_ids", []))
+
+        remaining = [it for it in saved if it.get("private_ip_id") not in restored_pip_ids]
+        row.value = {"month": month if not remaining else val.get("month", month), "saved": remaining}
         db.commit()
-        emit("success", f"流量网络恢复：本月已重新分配 {len(restored)} 个公网 IP", provider="bandwidth")
-        return {"ok": True, "restored": len(restored), "errors": errors}
+        if restored:
+            emit("success", f"流量网络恢复：本月已重新分配 {len(restored)} 个公网 IP", provider="bandwidth")
+        if remaining:
+            emit("warning", f"流量网络恢复：仍有 {len(remaining)} 台实例未恢复，已保留待重试", provider="bandwidth")
+        return {"ok": len(remaining) == 0, "restored": len(restored), "remaining": len(remaining), "errors": errors}
     except Exception as exc:  # noqa: BLE001
         emit("danger", f"流量网络恢复失败：{str(exc)[:200]}", provider="bandwidth")
         return {"ok": False, "error": str(exc)[:200]}

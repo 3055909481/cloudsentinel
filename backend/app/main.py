@@ -1,6 +1,7 @@
 """FastAPI 应用入口：注册 API、托管前端静态文件、管理调度引擎生命周期。"""
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -10,13 +11,14 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth, config, database, engine, events
-from .api import accounts, auth as auth_api, breaker, events as events_api, instances, settings, sshkeys, tasks
+from .api import accounts, auth as auth_api, breaker, events as events_api, hooks, instances, settings, sshkeys, tasks
 from .version import __version__
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_db()
+    events.bus.set_loop(asyncio.get_running_loop())
     engine.start()
     events.emit("info", f"控制台已启动 v{__version__}", provider="system")
     yield
@@ -33,8 +35,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 登录接口公开；其余 API 统一要求 Bearer token
+# 登录接口公开；外部补货 Webhook 自带 X-Hook-Token / Bearer 鉴权；其余 API 统一要求 Bearer token
 app.include_router(auth_api.router)
+app.include_router(hooks.router)
 
 _protected = [Depends(auth.require_auth)]
 app.include_router(tasks.router, dependencies=_protected)
@@ -57,6 +60,8 @@ if config.STATIC_DIR.exists():
 
     @app.get("/{full_path:path}")
     def spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
         index = config.STATIC_DIR / "index.html"
         if index.exists():
             return FileResponse(index)

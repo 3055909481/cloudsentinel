@@ -21,7 +21,10 @@ def list_tasks(db: Session = Depends(get_db)):
 
 @router.post("", response_model=TaskOut)
 def create_task(payload: TaskIn, db: Session = Depends(get_db)):
-    provider = get_provider(payload.provider)
+    try:
+        provider = get_provider(payload.provider)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     ok, err = provider.validate(payload.config)
     if not ok:
         raise HTTPException(400, err)
@@ -94,7 +97,8 @@ def run_task(task_id: int, db: Session = Depends(get_db)):
     row = db.query(Task).filter(Task.id == task_id).first()
     if not row:
         raise HTTPException(404, "任务不存在")
-    # 关闭 API 侧会话，避免在 provider 执行期间长时间持有连接
+    # 立即释放 API 侧会话，避免在 provider 执行期间长时间持有连接
+    db.close()
     result = engine.run_task_once(task_id, force=True)
     return {"ok": True, **result}
 

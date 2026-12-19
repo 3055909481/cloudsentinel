@@ -20,6 +20,11 @@ class EventBus:
         self._subscribers: set[asyncio.Queue] = set()
         self._lock = asyncio.Lock()
         self._buffer: deque[dict[str, Any]] = deque(maxlen=200)
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """保存 FastAPI 主事件循环，供后台同步线程安全投递 SSE 广播。"""
+        self._loop = loop
 
     async def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=200)
@@ -90,8 +95,16 @@ class EventBus:
             loop = asyncio.get_running_loop()
             loop.create_task(self.broadcast(payload))
         except RuntimeError:
-            # 无事件循环（同步线程）时，由外部显式调用 schedule_broadcast
-            self._buffer.append(payload)
+            # 后台同步线程：通过主事件循环线程安全地广播给所有 SSE 订阅者
+            if self._loop is not None and self._loop.is_running():
+                try:
+                    self._loop.call_soon_threadsafe(
+                        lambda p=payload: self._loop.create_task(self.broadcast(p))
+                    )
+                except RuntimeError:
+                    self._buffer.append(payload)
+            else:
+                self._buffer.append(payload)
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         return list(self._buffer)[-limit:]

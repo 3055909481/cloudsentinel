@@ -21,19 +21,63 @@ def providers():
     return provider_meta()
 
 
+def _redact_setting(key: str, value):
+    """脱敏敏感配置，避免通过列表/导出接口泄露明文密码与令牌。"""
+    if key in ("smtp_config", "imap_config") and isinstance(value, dict):
+        copied = dict(value)
+        if "password" in copied and copied["password"]:
+            copied["password"] = "******"
+        if isinstance(copied.get("value"), dict) and copied["value"].get("password"):
+            inner = dict(copied["value"])
+            inner["password"] = "******"
+            copied["value"] = inner
+        return copied
+    if key == "notify_channels" and isinstance(value, dict):
+        inner = value.get("value") if isinstance(value.get("value"), dict) else value
+        redacted = {}
+        for ch, cfg in inner.items():
+            if not isinstance(cfg, dict):
+                redacted[ch] = cfg
+                continue
+            c = dict(cfg)
+            if ch == "telegram" and c.get("bot_token"):
+                c["bot_token"] = "******"
+            if ch == "webhook" and c.get("secret"):
+                c["secret"] = "******"
+            if ch == "bark" and c.get("url"):
+                c["url"] = "******"
+            redacted[ch] = c
+        return {"value": redacted} if isinstance(value.get("value"), dict) else redacted
+    if key == "intel_hook_token":
+        if isinstance(value, dict) and value.get("value"):
+            return {"value": "******"}
+        return "******" if value else value
+    return value
+
+
 @router.get("/settings", response_model=list[SettingOut])
 def list_settings(db: Session = Depends(get_db)):
-    return db.query(Setting).all()
+    rows = db.query(Setting).all()
+    out = []
+    for r in rows:
+        if r.key == "admin_password":
+            continue
+        out.append(SettingOut(key=r.key, value=_redact_setting(r.key, r.value)))
+    return out
 
 
 @router.get("/settings/{key}")
 def get_setting(key: str, db: Session = Depends(get_db)):
+    if key == "admin_password":
+        raise HTTPException(403, "禁止通过通用设置接口访问密码")
     row = db.query(Setting).filter(Setting.key == key).first()
     return row.value if row else None
 
 
 @router.put("/settings/{key}")
 def set_setting(key: str, payload: SettingIn, db: Session = Depends(get_db)):
+    if key == "admin_password":
+        raise HTTPException(403, "禁止通过通用设置接口修改密码，请使用改密接口")
     row = db.query(Setting).filter(Setting.key == key).first()
     if not row:
         row = Setting(key=key, value=payload.value)

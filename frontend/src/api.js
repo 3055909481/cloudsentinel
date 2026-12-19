@@ -63,7 +63,7 @@ export const api = {
   updateBreaker: (b) => request('/api/breaker', { method: 'PUT', body: JSON.stringify(b) }),
   trip: (reason, source) => request(`/api/breaker/trip?reason=${encodeURIComponent(reason)}&source=${source || 'manual'}`, { method: 'POST' }),
   resetBreaker: () => request('/api/breaker/reset', { method: 'POST' }),
-  testEmail: () => request('/api/breaker/test-email', { method: 'POST' }),
+  testEmail: (channel) => request('/api/breaker/test-email' + (channel ? '?channel=' + encodeURIComponent(channel) : ''), { method: 'POST' }),
   mailStatus: () => request('/api/breaker/mail-status'),
   checkMailNow: () => request('/api/breaker/check-mail-now', { method: 'POST' }),
   diagnoseMail: () => request('/api/breaker/diagnose-mail', { method: 'POST' }),

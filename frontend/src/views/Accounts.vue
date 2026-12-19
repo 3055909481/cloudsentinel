@@ -52,7 +52,9 @@
           <select v-model="form.provider">
             <option value="oracle">Oracle Cloud</option>
             <option value="dmit">DMIT</option>
+            <option value="bandwagon">搬瓦工 BandwagonHost</option>
             <option value="wap">WAP / HiNet</option>
+            <option value="hetzner_auction">Hetzner 拍卖机</option>
             <option value="whmcs">通用 WHMCS</option>
           </select>
         </div>
@@ -109,7 +111,7 @@ const diagResult = ref(null)
 const diagName = ref('')
 
 function load() { api.accounts().then(r => accounts.value = r).catch(e => emit('toast', e.message)) }
-function providerLabel(p) { return { oracle: 'Oracle Cloud', dmit: 'DMIT', wap: 'WAP / HiNet', whmcs: '通用 WHMCS' }[p] || p }
+function providerLabel(p) { return { oracle: 'Oracle Cloud', dmit: 'DMIT', bandwagon: '搬瓦工', wap: 'WAP / HiNet', hetzner_auction: 'Hetzner 拍卖机', whmcs: '通用 WHMCS' }[p] || p }
 function openCreate() {
   editing.value = false; editId.value = null
   form.value = { name: '', provider: 'oracle', enabled: true, note: '' }

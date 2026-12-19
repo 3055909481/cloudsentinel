@@ -107,7 +107,7 @@ const clearDialog = ref(false)
 const keepRecent = ref(20)
 // 事件按 id 倒序，保留最新 N 条 => 删除 id <= 第 N+1 条的 id
 const keepRecentId = computed(() => {
-  const e = events.value[Math.max(0, keepRecent.value - 1)]
+  const e = events.value[Math.max(0, keepRecent.value)]
   return e ? e.id : 0
 })
 let es = null
@@ -163,6 +163,7 @@ function connectSSE() {
       try {
         const data = JSON.parse(ev.data)
         if (level.value && data.level !== level.value) return
+        if (events.value.some(e => e.id === data.id)) return
         events.value.unshift(data)
         if (events.value.length > 200) events.value.pop()
       } catch (_) {}

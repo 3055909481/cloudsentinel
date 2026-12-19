@@ -134,7 +134,7 @@ def fetch_bandwidth(db) -> dict:
     per_account = []
     errors = []
     total_gb = 0.0
-    quota = 10240.0
+    total_quota = 0.0
     reset_at = ""
     for acc in accounts:
         creds = decrypt_json(acc.credentials)
@@ -149,12 +149,12 @@ def fetch_bandwidth(db) -> dict:
                 continue
             per_account.append({"account": acc.name, **r})
             total_gb += r["used_gb"]
-            if r.get("quota_gb"):
-                quota = r["quota_gb"]
+            total_quota += float(r.get("quota_gb") or 10240.0)
             if r.get("reset_at"):
                 reset_at = r["reset_at"]
         except Exception as exc:  # noqa: BLE001
             errors.append({"account": acc.name, "error": str(exc)[:200]})
+    quota = total_quota if total_quota > 0 else 10240.0
     return {
         "used_gb": round(total_gb, 2), "quota_gb": quota,
         "pct": round(total_gb / quota * 100, 4) if quota else 0.0,

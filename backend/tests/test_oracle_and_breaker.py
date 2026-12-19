@@ -1,0 +1,220 @@
+"""Oracle Provider、熔断器与流量策略修复回归测试。"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from app import bandwidth_policy, breaker, cloudstate
+from app.models import Account, BreakerState, Setting, SshKey, Task
+from app.providers.oracle import OracleProvider
+from app.security import encrypt_json
+
+
+def test_find_subnet_uses_network_client(monkeypatch):
+    op = OracleProvider()
+    called = {"vcns": 0, "subnets": 0}
+
+    class FakeNetwork:
+        def list_vcns(self, compartment_id):
+            called["vcns"] += 1
+            return SimpleNamespace(data=[SimpleNamespace(id="vcn-1")])
+
+        def list_subnets(self, compartment_id, vcn_id):
+            called["subnets"] += 1
+            assert vcn_id == "vcn-1"
+            return SimpleNamespace(data=[SimpleNamespace(id="subnet-1")])
+
+    monkeypatch.setattr(op, "_network_client", lambda creds, region=None: FakeNetwork())
+    task = SimpleNamespace(config={"region": "ap-tokyo-1"})
+    creds = {"tenancy_ocid": "t-1"}
+    assert op._find_subnet(creds, task) == "subnet-1"
+    assert called == {"vcns": 1, "subnets": 1}
+
+
+def test_stop_all_and_selective_stop_multi_region_and_protected(temp_db, monkeypatch):
+    db = temp_db()
+    try:
+        acc = Account(provider="oracle", name="oci-1", enabled=True, credentials=encrypt_json({"tenancy_ocid": "t1"}))
+        db.add(acc)
+        db.commit()
+        db.refresh(acc)
+        db.add(Task(name="t1", provider="oracle", account_id=acc.id, config={"protected_instance_ids": "inst-task-prot"}))
+        db.commit()
+        acc_id = acc.id
+    finally:
+        db.close()
+
+    stopped_calls: list[tuple[str, str, str]] = []
+
+    def make_compute(region):
+        if region == "ap-tokyo-1":
+            insts = [
+                SimpleNamespace(id="inst-acc-prot", display_name="p1", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", shape_config=SimpleNamespace(ocpus=2, memory_in_gbs=12), time_created=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+                SimpleNamespace(id="inst-task-prot", display_name="p2", shape="VM.Standard.E2.1.Micro", lifecycle_state="RUNNING", shape_config=None, time_created=datetime(2026, 1, 2, tzinfo=timezone.utc)),
+                SimpleNamespace(id="inst-paid", display_name="paid", shape="VM.Standard.E4.Flex", lifecycle_state="RUNNING", shape_config=SimpleNamespace(ocpus=1, memory_in_gbs=8), time_created=datetime(2026, 2, 1, tzinfo=timezone.utc)),
+            ]
+        else:
+            insts = [
+                SimpleNamespace(id="inst-arm-old", display_name="a-old", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", shape_config=SimpleNamespace(ocpus=2, memory_in_gbs=12), time_created=datetime(2026, 1, 3, tzinfo=timezone.utc)),
+                SimpleNamespace(id="inst-arm-new", display_name="a-new", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", shape_config=SimpleNamespace(ocpus=2, memory_in_gbs=12), time_created=datetime(2026, 3, 1, tzinfo=timezone.utc)),
+            ]
+
+        class FakeCompute:
+            def list_instances(self, compartment_id):
+                return SimpleNamespace(data=insts)
+
+            def instance_action(self, instance_id, action):
+                stopped_calls.append((region, instance_id, action))
+
+        return FakeCompute()
+
+    op = OracleProvider()
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (make_compute(region), None, None, None))
+    creds = {
+        "tenancy_ocid": "t1",
+        "regions": "ap-tokyo-1,ap-seoul-1",
+        "protected_instance_ids": "inst-acc-prot",
+    }
+
+    res = op.selective_stop_for_budget(creds, stop_paid=True, account_id=acc_id)
+    assert [x["id"] for x in res["paid_stopped"]] == ["inst-paid"]
+    assert ("ap-tokyo-1", "inst-paid", "STOP") in stopped_calls
+    assert all(x[1] not in ("inst-acc-prot", "inst-task-prot") for x in stopped_calls)
+
+    stopped_calls.clear()
+    count = op.stop_all(SimpleNamespace(id=acc_id), creds)
+    assert count == 3  # inst-paid, inst-arm-old, inst-arm-new
+    assert all(action == "STOP" for _, _, action in stopped_calls)
+
+
+def test_dry_run_unified_across_breaker_and_bandwidth(temp_db):
+    db = temp_db()
+    try:
+        st = db.query(BreakerState).first()
+        st.dry_run = True
+        db.commit()
+        assert breaker.is_dry_run(db) is True
+        assert bandwidth_policy.dry_run(db) is True
+
+        st.dry_run = False
+        db.commit()
+        assert breaker.is_dry_run(db) is False
+        assert bandwidth_policy.dry_run(db) is False
+    finally:
+        db.close()
+
+
+def test_bandwidth_policy_get_policy_formats_and_restore_keeps_failures(temp_db, monkeypatch):
+    db = temp_db()
+    try:
+        acc1 = Account(provider="oracle", name="a1", enabled=True, credentials=encrypt_json({"tenancy_ocid": "t1", "private_key": "pk1"}))
+        acc2 = Account(provider="oracle", name="a2", enabled=True, credentials=encrypt_json({"tenancy_ocid": "t2", "private_key": "pk2"}))
+        db.add_all([acc1, acc2])
+        db.commit()
+        db.refresh(acc1)
+        db.refresh(acc2)
+
+        row = db.query(Setting).filter(Setting.key == "bandwidth_policy").first()
+        row.value = {"levels": [{"pct": 80, "action": "notify"}]}
+        db.commit()
+        assert bandwidth_policy.get_policy(db)["levels"] == [{"pct": 80, "action": "notify"}]
+
+        db.add(Setting(key="bandwidth_cut_state", value={
+            "month": "2026-11",
+            "saved": [
+                {"account_id": acc1.id, "instance_id": "i1", "private_ip_id": "pip-1", "region": "ap-tokyo-1"},
+                {"account_id": acc2.id, "instance_id": "i2", "private_ip_id": "pip-2", "region": "ap-seoul-1"},
+            ],
+        }))
+        db.commit()
+    finally:
+        db.close()
+
+    def fake_restore(self, creds, saved):
+        if creds["tenancy_ocid"] == "t1":
+            return {"restored": [{"instance_id": "i1", "public_ip": "1.2.3.4"}], "restored_ids": ["pip-1"], "errors": []}
+        return {"restored": [], "restored_ids": [], "errors": [{"instance_id": "i2", "error": "boom"}]}
+
+    monkeypatch.setattr(OracleProvider, "restore_network", fake_restore)
+    res = bandwidth_policy.restore_network_if_new_month(force=True)
+    assert res["ok"] is False
+    assert res["restored"] == 1
+    assert res["remaining"] == 1
+
+    db = temp_db()
+    try:
+        saved = db.query(Setting).filter(Setting.key == "bandwidth_cut_state").first().value["saved"]
+        assert len(saved) == 1 and saved[0]["private_ip_id"] == "pip-2"
+    finally:
+        db.close()
+
+
+def test_oracle_attempt_does_not_leak_ssh_key_on_failure(temp_db, monkeypatch):
+    op = OracleProvider()
+
+    class FakeComputeFail:
+        def create_compute_capacity_report(self, create_compute_capacity_report_details):
+            raise RuntimeError("no report")
+
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[])
+
+        def launch_instance(self, launch_instance_details):
+            raise RuntimeError("Out of host capacity.")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeComputeFail(), None, None, None))
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task: ["AD-1"])
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task: "subnet-1")
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None: "img-1")
+
+    task = SimpleNamespace(id=1, name="t-arm", config={"shape": "A1:2:12", "region": "ap-tokyo-1"})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk", "region": "ap-tokyo-1"}
+
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert res.won is False
+    db = temp_db()
+    try:
+        assert db.query(SshKey).count() == 0, "launch 失败不能在数据库留下孤儿 SSH 密钥"
+    finally:
+        db.close()
+
+
+def test_oracle_validate_reads_db_arm_high_spec(temp_db):
+    op = OracleProvider()
+    assert op.validate({"shape": "A1:4:24"})[0] is False
+
+    db = temp_db()
+    try:
+        row = db.query(Setting).filter(Setting.key == "arm_allow_high_spec").first()
+        row.value = {"value": True}
+        db.commit()
+    finally:
+        db.close()
+
+    assert op.validate({"shape": "A1:4:24"})[0] is True
+
+
+def test_oracle_bandwidth_daily_dedup_and_multi_account_quota(temp_db, monkeypatch):
+    op = OracleProvider()
+    items = [
+        SimpleNamespace(service="VCN", sku_name="Outbound Data Transfer", unit="GB", computed_quantity=10.0, time_usage_started="2026-12-01T00:00:00Z"),
+        SimpleNamespace(service="VCN", sku_name="Outbound Data Transfer", unit="GB", computed_quantity=10.0, time_usage_started="2026-12-01T00:00:00Z"),  # 同日多币种重复
+        SimpleNamespace(service="VCN", sku_name="Outbound Data Transfer", unit="GB", computed_quantity=10.0, time_usage_started="2026-12-02T00:00:00Z"),  # 不同日同量，不能误去重
+    ]
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (None, None, None, object()))
+    monkeypatch.setattr(op, "_usage_request", lambda *a, **kw: SimpleNamespace(data=SimpleNamespace(items=items)))
+
+    bw = op.check_bandwidth({"tenancy_ocid": "t1"}, "t1")
+    assert bw["used_gb"] == 20.0
+
+    # 多账号配额累加
+    db = temp_db()
+    try:
+        db.add(Account(provider="oracle", name="a1", enabled=True, credentials=encrypt_json({"tenancy_ocid": "t1", "private_key": "k"})))
+        db.add(Account(provider="oracle", name="a2", enabled=True, credentials=encrypt_json({"tenancy_ocid": "t2", "private_key": "k"})))
+        db.commit()
+        result = cloudstate.fetch_bandwidth(db)
+        assert result["used_gb"] == 40.0
+        assert result["quota_gb"] == 20480.0
+    finally:
+        db.close()

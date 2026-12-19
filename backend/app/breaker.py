@@ -139,6 +139,22 @@ def _setting_number(key: str, default: int) -> int:
         db.close()
 
 
+def is_dry_run(db: Session | None = None) -> bool:
+    """统一读取演练模式开关：以 BreakerState.dry_run 为准（回退环境变量 DRY_RUN）。"""
+    from . import config
+
+    own = db is None
+    session = db or SessionLocal()
+    try:
+        state = session.query(BreakerState).first()
+        if state is not None and state.dry_run is not None:
+            return bool(state.dry_run)
+        return bool(config.DRY_RUN)
+    finally:
+        if own:
+            session.close()
+
+
 def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int, dict]) -> dict:
     """预算超支的区分处理（方案 B），不触发全局熔断锁死。
 
@@ -150,7 +166,7 @@ def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int
     from .providers.oracle import OracleProvider
 
     stop_paid = _setting_bool("stop_paid_on_budget", True)
-    dry_run = _setting_bool("dry_run", False)
+    dry_run = is_dry_run()
     summary: dict = {"stop_paid": stop_paid, "dry_run": dry_run, "accounts": []}
 
     # 冷却：区分处理后一段时间内不重复停机（可配，默认 3600 秒）
@@ -189,7 +205,7 @@ def trip_budget(reason: str, oracle_accounts: list[Account], creds_map: dict[int
             continue
         try:
             provider = OracleProvider()
-            res = provider.selective_stop_for_budget(creds, stop_paid)
+            res = provider.selective_stop_for_budget(creds, stop_paid, account_id=acc.id)
             item.update(res)
             stopped = len(res["paid_stopped"]) + len(res["arm_stopped"])
             emit("warning",

@@ -303,21 +303,75 @@ def _domain_ok(domain: str, allowed: list[str]) -> bool:
     return any(domain == d or domain.endswith("." + d) for d in allowed)
 
 
+_IMAP_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_imap_date(dt: datetime) -> str:
+    """生成不受系统 locale 影响的 IMAP 英文日期格式，例如 19-Dec-2026。"""
+    return f"{dt.day:02d}-{_IMAP_MONTHS[dt.month]}-{dt.year}"
+
+
+def _load_seen_uids(key: str) -> set[bytes]:
+    """从数据库加载指定 IMAP 账号的已处理 UID 集合。"""
+    raw = _get_setting_raw("mailwatch_seen_uids")
+    if isinstance(raw, dict) and raw.get("key") == key:
+        uids = raw.get("uids") or []
+        return {str(u).encode("ascii", errors="ignore") for u in uids if str(u).strip()}
+    return set()
+
+
+def _save_seen_uids(key: str, seen: set[bytes]) -> None:
+    """持久化最近 500 个已处理 UID，避免重连清空基线导致漏检告警邮件。"""
+    def _uid_sort_key(b: bytes):
+        s = b.decode("ascii", errors="ignore")
+        return (0, int(s)) if s.isdigit() else (1, s)
+
+    ordered = sorted(seen, key=_uid_sort_key)[-500:]
+    payload = {"key": key, "uids": [u.decode("ascii", errors="ignore") for u in ordered]}
+    db = SessionLocal()
+    try:
+        row = db.query(Setting).filter(Setting.key == "mailwatch_seen_uids").first()
+        if row is None:
+            db.add(Setting(key="mailwatch_seen_uids", value=payload))
+        else:
+            row.value = payload
+        db.commit()
+    finally:
+        db.close()
+
+
 def _body_of(msg) -> str:
-    texts = []
+    plain_texts = []
+    html_texts = []
     if msg.is_multipart():
         for part in msg.walk():
-            if part.get_content_type() == "text/plain":
+            ctype = part.get_content_type()
+            if ctype == "text/plain":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    texts.append(payload.decode(
+                    plain_texts.append(payload.decode(
+                        part.get_content_charset() or "utf-8", errors="ignore"))
+            elif ctype == "text/html":
+                payload = part.get_payload(decode=True)
+                if payload:
+                    html_texts.append(payload.decode(
                         part.get_content_charset() or "utf-8", errors="ignore"))
     else:
         payload = msg.get_payload(decode=True)
         if payload:
-            texts.append(payload.decode(
-                msg.get_content_charset() or "utf-8", errors="ignore"))
-    return "\n".join(texts)[:20000]
+            decoded = payload.decode(msg.get_content_charset() or "utf-8", errors="ignore")
+            if msg.get_content_type() == "text/html":
+                html_texts.append(decoded)
+            else:
+                plain_texts.append(decoded)
+    if plain_texts:
+        return "\n".join(plain_texts)[:20000]
+    if html_texts:
+        from bs4 import BeautifulSoup
+
+        raw_html = "\n".join(html_texts)
+        return BeautifulSoup(raw_html, "html.parser").get_text("\n", strip=True)[:20000]
+    return ""
 
 
 def check_mail() -> dict:
@@ -371,7 +425,9 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     new_conn = _login(_factory, user, password)  # 单次登录，失败即抛
     _session["conn"] = new_conn
     _session["key"] = key
-    _session["seen_uids"] = set()  # 新会话重建基线，历史邮件不触发
+    # 从数据库恢复已处理 UID；仅在账号首次接入（无持久化记录）时才建立基线，
+    # 防止 25 分钟主动重连或空闲断连期间到达的超支邮件被当作历史邮件跳过。
+    _session["seen_uids"] = _load_seen_uids(key)
     _session["connected_at"] = now
     _session["retry_after"] = 0.0
     _consecutive_login_failures = 0  # 重连成功，清零失败计数
@@ -426,29 +482,29 @@ def _check_mail_unlocked() -> dict:
         conn.noop()
         _consecutive_login_failures = 0  # 连接可用即清零
 
-        # 只读选中收件箱
+        # 只读选中收件箱，并使用 UID 命令避免删信导致消息序列号错位
         conn.select("INBOX", readonly=True)
-        since = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
-        typ, data = conn.search(None, f'(SINCE {since})')
+        since = _format_imap_date(datetime.now() - timedelta(days=lookback_days))
+        typ, data = conn.uid("search", None, f"(SINCE {since})")
         ids = data[0].split() if data and data[0] else []
 
-        # 只处理「本次新出现」的 UID；首次连接建立基线，不触发历史邮件。
+        # 只处理「本次新出现」的 UID；仅首次接入（无持久化 UID 记录）建立基线。
         seen: set[bytes] = _session["seen_uids"]
-        new_ids = [mid for mid in ids if mid not in seen]
         first_run = not seen
         if first_run:
             seen.update(ids)
+            _save_seen_uids(key, seen)
             _status.update(last_status="ok", last_success=datetime.now(),
                            last_message=f"已建立邮件基线（{len(ids)} 封），历史邮件不触发", scanned=0)
-            # 基线信息只更新状态卡，不写事件流——每次断连重连都会重建基线，emit 会刷屏。
             return {"status": "ok", "scanned": 0, "baseline": True}
 
+        new_ids = [mid for mid in ids if mid not in seen]
         scanned = 0
         matched = []
         for mid in new_ids[-100:]:  # 最多处理最近 100 封新邮件
             seen.add(mid)  # 无论是否命中都标记，避免重复处理
-            typ, msg_data = conn.fetch(mid, "(RFC822)")
-            if not msg_data or not msg_data[0]:
+            typ, msg_data = conn.uid("fetch", mid, "(RFC822)")
+            if not msg_data or not msg_data[0] or not isinstance(msg_data[0], tuple):
                 continue
             msg = email.message_from_bytes(msg_data[0][1])
             subject = _decode(msg.get("Subject"))
@@ -467,6 +523,9 @@ def _check_mail_unlocked() -> dict:
                 continue
             scanned += 1
             matched.append({"subject": subject, "from": sender, "keywords": hit})
+
+        if new_ids:
+            _save_seen_uids(key, seen)
 
         # 更新最后检查时间
         db = SessionLocal()

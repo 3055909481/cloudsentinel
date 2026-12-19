@@ -121,7 +121,22 @@ class OracleProvider(BaseProvider):
         shapes = self._candidate_shapes(config)
         if not shapes:
             return False, "请选择规格或填写候选规格"
-        allow_high = bool(config.get("allow_high_spec")) or ARM_ALLOW_HIGH_SPEC
+        db_allow_high = False
+        try:
+            from ..database import SessionLocal
+            from ..models import Setting
+
+            db = SessionLocal()
+            try:
+                row = db.query(Setting).filter(Setting.key == "arm_allow_high_spec").first()
+                if row and row.value is not None:
+                    val = row.value.get("value") if isinstance(row.value, dict) and "value" in row.value else row.value
+                    db_allow_high = val if isinstance(val, bool) else str(val).lower() in ("true", "1", "yes", "on")
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+        allow_high = bool(config.get("allow_high_spec")) or db_allow_high or ARM_ALLOW_HIGH_SPEC
         for shape in shapes:
             ok, err = self._validate_shape(shape, allow_high)
             if not ok:
@@ -348,18 +363,77 @@ class OracleProvider(BaseProvider):
         ads = identity.list_availability_domains(compartment_id=credentials["tenancy_ocid"]).data
         return [ad.name for ad in ads]
 
+    def _network_client(self, credentials: dict[str, Any], region: str | None = None):
+        """创建区域级 VirtualNetworkClient。"""
+        import oci
+
+        signer = oci.signer.Signer(
+            credentials["tenancy_ocid"],
+            credentials["user_ocid"],
+            credentials["fingerprint"],
+            "",
+            credentials.get("private_key_passphrase") or None,
+            private_key_content=credentials["private_key"],
+        )
+        region = region or credentials.get("region")
+        cfg = {
+            "region": region,
+            "user": credentials["user_ocid"],
+            "tenancy": credentials["tenancy_ocid"],
+            "fingerprint": credentials["fingerprint"],
+            "key_file": "",
+        }
+        return oci.core.VirtualNetworkClient(cfg, signer=signer, retry_strategy=self._retry_strategy(oci))
+
+    @staticmethod
+    def _regions_for(credentials: dict[str, Any]) -> list[str | None]:
+        """解析账号配置中的区域列表，未配置时回退 [None]。"""
+        raw = credentials.get("regions") or credentials.get("region") or ""
+        if isinstance(raw, list):
+            regions = [str(r).strip() for r in raw if str(r).strip()]
+        else:
+            regions = [r.strip() for r in str(raw).replace(";", ",").split(",") if r.strip()]
+        return regions or [None]
+
+    @staticmethod
+    def _protected_ids(credentials: dict[str, Any], account_id: int | None = None) -> set[str]:
+        """合并账号级与任务级的保护实例 OCID 名单。"""
+        protected: set[str] = set()
+        raw = credentials.get("protected_instance_ids", "")
+        if isinstance(raw, str):
+            protected |= {x.strip() for x in raw.split(",") if x.strip()}
+        elif isinstance(raw, list):
+            protected |= {str(x).strip() for x in raw if str(x).strip()}
+        try:
+            from ..database import SessionLocal
+
+            db = SessionLocal()
+            try:
+                q = db.query(Task).filter(Task.provider == "oracle")
+                if account_id is not None:
+                    q = q.filter(Task.account_id == account_id)
+                for t in q.all():
+                    traw = (t.config or {}).get("protected_instance_ids", "")
+                    if isinstance(traw, str):
+                        protected |= {x.strip() for x in traw.split(",") if x.strip()}
+                    elif isinstance(traw, list):
+                        protected |= {str(x).strip() for x in traw if str(x).strip()}
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return protected
+
     def _find_subnet(self, credentials: dict[str, Any], task: Task) -> str | None:
         configured = (task.config or {}).get("subnet_id")
         if configured:
             return configured
         # 复用已有子网：从 tenancy 下查找第一个 subnet 所在 VCN
-        import oci
-
-        _, identity, _, _ = self._clients(credentials, task.config.get("region"))
+        network = self._network_client(credentials, task.config.get("region"))
         compartment = self._compartment(credentials, task)
-        vcns = identity.list_vcns(compartment_id=compartment).data
+        vcns = network.list_vcns(compartment_id=compartment).data
         for vcn in vcns:
-            nets = identity.list_subnets(compartment_id=compartment, vcn_id=vcn.id).data
+            nets = network.list_subnets(compartment_id=compartment, vcn_id=vcn.id).data
             if nets:
                 return nets[0].id
         return None
@@ -620,21 +694,16 @@ class OracleProvider(BaseProvider):
 
         ssh_key = credentials.get("ssh_public_key") or cfg.get("ssh_public_key") or ""
         ssh_key_id = None
+        pending_private_pem = ""
+        pending_public_ssh = ""
         if not ssh_key:
-            # 用户未提供公钥：自动生成 ed25519 密钥对，公钥注入实例，私钥加密入库，
-            # 这样抢到的机器面板可下载私钥登录（对齐参考项目 oracle-watch 行为）。
+            # 用户未提供公钥：先在内存中生成 ed25519 密钥对，仅在 launch_instance 成功后才落库，
+            # 避免容量不足反复失败产生大量孤儿密钥记录。
             try:
-                from ..database import SessionLocal
-                from ..sshkey import auto_ensure_key
+                from ..sshkey import generate_keypair
 
-                kdb = SessionLocal()
-                try:
-                    krow = auto_ensure_key(kdb, f"auto-{task.name}-{int(time.time())}")
-                    ssh_key = krow.public_key
-                    ssh_key_id = krow.id
-                finally:
-                    kdb.close()
-                emit("info", f"已为任务「{task.name}」自动生成 SSH 密钥对（#{ssh_key_id}），私钥加密保存", provider=self.type)
+                pending_private_pem, pending_public_ssh = generate_keypair()
+                ssh_key = pending_public_ssh
             except Exception as exc:  # noqa: BLE001 生成失败不阻断抢机（实例仍可创建，只是无公钥）
                 emit("warning", f"SSH 密钥自动生成失败，本次不带公钥创建：{str(exc)[:150]}", provider=self.type)
         metadata = {"ssh_authorized_keys": ssh_key} if ssh_key else None
@@ -658,6 +727,29 @@ class OracleProvider(BaseProvider):
         try:
             resp = compute.launch_instance(launch_instance_details=details)
             inst = resp.data
+            if pending_private_pem and pending_public_ssh:
+                try:
+                    from ..database import SessionLocal
+                    from ..models import SshKey
+                    from ..sshkey import encrypt_private, fingerprint
+
+                    kdb = SessionLocal()
+                    try:
+                        krow = SshKey(
+                            name=f"auto-{task.name}-{int(time.time())}",
+                            public_key=pending_public_ssh,
+                            private_key_enc=encrypt_private(pending_private_pem),
+                            fingerprint=fingerprint(pending_public_ssh),
+                        )
+                        kdb.add(krow)
+                        kdb.commit()
+                        kdb.refresh(krow)
+                        ssh_key_id = krow.id
+                    finally:
+                        kdb.close()
+                    emit("info", f"已为任务「{task.name}」保存自动生成的 SSH 密钥对（#{ssh_key_id}）", provider=self.type)
+                except Exception as kexc:  # noqa: BLE001
+                    emit("warning", f"SSH 私钥落库失败（实例已创建 {inst.id}）：{str(kexc)[:150]}", provider=self.type)
             emit(
                 "success",
                 f"抢到 Oracle {parsed['shape']} {ad} · {inst.id}",
@@ -833,34 +925,35 @@ class OracleProvider(BaseProvider):
         return 0.0
 
     def stop_all(self, account: Account, credentials: dict[str, Any]) -> int:
-        """熔断：停止该账号下所有运行中的实例（只停不删），跳过保护名单。"""
-        from oci.core.models import InstanceActionDetails
-
-        compute, _, _, _ = self._clients(credentials)
+        """熔断：停止该账号下所有运行中的实例（只停不删），跳过保护名单，覆盖多区域。"""
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
-        protected = set()
-        # 保护名单可能来自账号凭证或各任务配置
-        for raw in [credentials.get("protected_instance_ids", "")]:
-            if isinstance(raw, str):
-                protected |= {x.strip() for x in raw.split(",") if x.strip()}
+        protected = self._protected_ids(credentials, getattr(account, "id", None))
 
-        instances = compute.list_instances(compartment_id=compartment).data
         stopped = 0
-        for inst in instances:
-            if inst.id in protected or inst.lifecycle_state != "RUNNING":
-                continue
+        for region in self._regions_for(credentials):
             try:
-                compute.instance_action(
-                    instance_id=inst.id,
-                    instance_action_details=InstanceActionDetails(action="STOP", type="instance"),
-                )
-                stopped += 1
-                emit("warning", f"熔断停机：{inst.display_name} ({inst.id})", provider=self.type)
+                compute, _, _, _ = self._clients(credentials, region)
+                instances = compute.list_instances(compartment_id=compartment).data
             except Exception as exc:  # noqa: BLE001
-                emit("danger", f"停机失败 {inst.id}：{str(exc)[:200]}", provider=self.type)
+                emit("danger", f"列举实例失败（{region or '默认'}）：{str(exc)[:200]}", provider=self.type)
+                continue
+            for inst in instances:
+                if inst.id in protected or inst.lifecycle_state != "RUNNING":
+                    continue
+                try:
+                    compute.instance_action(instance_id=inst.id, action="STOP")
+                    stopped += 1
+                    emit("warning", f"熔断停机：{inst.display_name} ({inst.id})", provider=self.type)
+                except Exception as exc:  # noqa: BLE001
+                    emit("danger", f"停机失败 {inst.id}：{str(exc)[:200]}", provider=self.type)
         return stopped
 
-    def selective_stop_for_budget(self, credentials: dict[str, Any], stop_paid: bool) -> dict:
+    def selective_stop_for_budget(
+        self,
+        credentials: dict[str, Any],
+        stop_paid: bool,
+        account_id: int | None = None,
+    ) -> dict:
         """预算超支的选择性停机（方案 B），返回处理摘要。
 
         规则（按用户确认的额度模型）：
@@ -869,39 +962,35 @@ class OracleProvider(BaseProvider):
           - 免费 ARM（A1.Flex）→ 所有 A1 共享 4 OCPU / 24GB 池；超额计费时，
             按创建时间倒序停最新的 ARM，直到回到额度内。保留先抢到的旧机。
           - 免费 AMD（E2.1.Micro）→ 单独算、不占 ARM 池，始终保留不动。
-        只停不删，跳过保护名单；DRY_RUN 由调用方统一处理。
+        只停不删，跳过保护名单，覆盖多区域；DRY_RUN 由调用方统一处理。
         """
-        from oci.core.models import InstanceActionDetails
-
-        compute, _, _, _ = self._clients(credentials)
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
-        protected = set()
-        for raw in [credentials.get("protected_instance_ids", "")]:
-            if isinstance(raw, str):
-                protected |= {x.strip() for x in raw.split(",") if x.strip()}
+        protected = self._protected_ids(credentials, account_id)
 
-        instances = [
-            i for i in compute.list_instances(compartment_id=compartment).data
-            if getattr(i, "lifecycle_state", "") == "RUNNING" and i.id not in protected
-        ]
+        instances_with_client: list[tuple[Any, Any]] = []
+        for region in self._regions_for(credentials):
+            try:
+                compute, _, _, _ = self._clients(credentials, region)
+                for i in compute.list_instances(compartment_id=compartment).data:
+                    if getattr(i, "lifecycle_state", "") == "RUNNING" and i.id not in protected:
+                        instances_with_client.append((i, compute))
+            except Exception as exc:  # noqa: BLE001
+                emit("danger", f"列举实例失败（{region or '默认'}）：{str(exc)[:200]}", provider=self.type)
 
         def shape_of(i):
             return getattr(i, "shape", "") or ""
 
         def arm_usage(insts):
             ocpu = mem = 0.0
-            for i in insts:
+            for i, _ in insts:
                 sc = getattr(i, "shape_config", None)
                 ocpu += float(getattr(sc, "ocpus", 0) or 0)
                 mem += float(getattr(sc, "memory_in_gbs", 0) or 0)
             return ocpu, mem
 
-        def do_stop(i, bucket):
+        def do_stop(i, compute, bucket):
             try:
-                compute.instance_action(
-                    instance_id=i.id,
-                    instance_action_details=InstanceActionDetails(action="STOP", type="instance"),
-                )
+                compute.instance_action(instance_id=i.id, action="STOP")
                 bucket.append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
                 emit("warning", f"预算区分停机：{getattr(i, 'display_name', i.id)} ({i.shape})", provider=self.type)
                 return True
@@ -915,32 +1004,36 @@ class OracleProvider(BaseProvider):
         }
 
         # 1) 付费规格：存在即计费，停对应实例（开关控制）
-        paid = [i for i in instances if shape_of(i) not in ("VM.Standard.E2.1.Micro", "VM.Standard.A1.Flex")]
-        for i in paid:
+        paid = [(i, c) for i, c in instances_with_client if shape_of(i) not in ("VM.Standard.E2.1.Micro", "VM.Standard.A1.Flex")]
+        for i, c in paid:
             if stop_paid:
-                do_stop(i, result["paid_stopped"])
+                do_stop(i, c, result["paid_stopped"])
             else:
                 result["paid_kept"].append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
 
         # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到 4/24 为止
-        arms = [i for i in instances if shape_of(i) == "VM.Standard.A1.Flex"]
+        arms = [(i, c) for i, c in instances_with_client if shape_of(i) == "VM.Standard.A1.Flex"]
         ocpu, mem = arm_usage(arms)
         result["arm_ocpu"], result["arm_mem"] = round(ocpu, 2), round(mem, 2)
         if ocpu > 4 or mem > 24:
-            arms_sorted = sorted(arms, key=lambda x: (getattr(x, "time_created", None) or datetime.min.replace(tzinfo=timezone.utc)), reverse=True)
-            for i in arms_sorted:
+            arms_sorted = sorted(
+                arms,
+                key=lambda x: (getattr(x[0], "time_created", None) or datetime.min.replace(tzinfo=timezone.utc)),
+                reverse=True,
+            )
+            for i, c in arms_sorted:
                 if ocpu <= 4 and mem <= 24:
                     break
                 sc = getattr(i, "shape_config", None)
                 i_ocpu = float(getattr(sc, "ocpus", 0) or 0)
                 i_mem = float(getattr(sc, "memory_in_gbs", 0) or 0)
-                if do_stop(i, result["arm_stopped"]):
+                if do_stop(i, c, result["arm_stopped"]):
                     ocpu -= i_ocpu
                     mem -= i_mem
             result["arm_ocpu"], result["arm_mem"] = round(max(0, ocpu), 2), round(max(0, mem), 2)
 
         # 3) AMD 免费：保留不动
-        result["amd_kept"] = sum(1 for i in instances if shape_of(i) == "VM.Standard.E2.1.Micro")
+        result["amd_kept"] = sum(1 for i, _ in instances_with_client if shape_of(i) == "VM.Standard.E2.1.Micro")
         return result
 
     def list_instances(self, credentials: dict[str, Any], region: str | None = None) -> list[dict[str, Any]]:
@@ -1090,8 +1183,9 @@ class OracleProvider(BaseProvider):
                 qty /= 1024 * 1024
             elif "byte" in unit:
                 qty /= 1024 ** 3
-            # 去重：同一 service+region+sku+unit+qty 只算一次（多币种重复行）
-            key = (service, region, sku, unit, qty)
+            # 去重：同一 day+service+region+sku+unit+qty 只算一次（多币种重复行，但不误去重不同日期）
+            day = str(getattr(item, "time_usage_started", "") or "")
+            key = (day, service, region, sku, unit, qty)
             if key in seen:
                 continue
             seen.add(key)
@@ -1112,88 +1206,83 @@ class OracleProvider(BaseProvider):
             "reset_at": reset.isoformat(),
         }
 
-    def cut_network(self, credentials: dict[str, Any], instance_ids: list[str] | None = None) -> dict:
+    def cut_network(
+        self,
+        credentials: dict[str, Any],
+        instance_ids: list[str] | None = None,
+        account_id: int | None = None,
+    ) -> dict:
         """断网止血：删除实例主网卡的临时公网 IP（实例保持 RUNNING，IP 会变）。
 
-        返回 {"cut": [...], "saved": [...], "errors": [...]}。saved 里保存了
-        vnic_id / private_ip_id，供 restore_network() 重新分配公网 IP。
+        跳过保护名单并覆盖多区域。返回 {"cut": [...], "saved": [...], "errors": [...]}。
+        saved 里保存了 vnic_id / private_ip_id / region，供 restore_network() 重新分配公网 IP。
         """
         import oci
 
-        signer = oci.signer.Signer(
-            credentials["tenancy_ocid"], credentials["user_ocid"], credentials["fingerprint"], "",
-            credentials.get("private_key_passphrase") or None,
-            private_key_content=credentials["private_key"],
-        )
-        region = credentials.get("region")
-        cfg = {"region": region, "user": credentials["user_ocid"],
-               "tenancy": credentials["tenancy_ocid"], "fingerprint": credentials["fingerprint"], "key_file": ""}
-        compute = oci.core.ComputeClient(cfg, signer=signer)
-        network = oci.core.VirtualNetworkClient(cfg, signer=signer)
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
-
-        instances = compute.list_instances(compartment_id=compartment).data
-        # Vnic 对象没有 public_ip_id/private_ip_id 属性，需从 PublicIp 列表按 IP 匹配
-        public_ips = network.list_public_ips(
-            scope=oci.core.models.PublicIp.SCOPE_INTERNET,
-            compartment_id=compartment,
-        ).data if hasattr(oci.core.models.PublicIp, "SCOPE_INTERNET") else []
-        # 兼容常量缺失：直接按 scope 字符串查
-        if not public_ips:
-            public_ips = network.list_public_ips(scope="INTERNET", compartment_id=compartment).data
-        ip_by_addr = {getattr(p, "ip_address", ""): p for p in public_ips}
+        protected = self._protected_ids(credentials, account_id)
 
         result: dict = {"cut": [], "saved": [], "errors": []}
-        for inst in instances:
-            if getattr(inst, "lifecycle_state", "") != "RUNNING":
-                continue
-            if instance_ids and inst.id not in instance_ids:
-                continue
+        for region in self._regions_for(credentials):
             try:
-                atts = compute.list_vnic_attachments(compartment_id=compartment, instance_id=inst.id).data
-                for att in atts:
-                    vnic = network.get_vnic(vnic_id=att.vnic_id).data
-                    pub_addr = getattr(vnic, "public_ip", "")
-                    if not pub_addr:
-                        continue
-                    pip = ip_by_addr.get(pub_addr)
-                    # 记录恢复所需信息（private_ip_id 用于重新分配公网 IP）
-                    saved_item = {
-                        "instance_id": inst.id, "vnic_id": att.vnic_id,
-                        "private_ip_id": getattr(pip, "private_ip_id", "") if pip else "",
-                        "old_public_ip": pub_addr,
-                    }
-                    if pip and getattr(pip, "id", None):
-                        network.delete_public_ip(public_ip_id=pip.id)
-                        result["cut"].append(inst.id)
-                        result["saved"].append(saved_item)
-                        emit("warning", f"流量断网：已移除 {inst.display_name} 的公网 IP {pub_addr}", provider=self.type)
-                    else:
-                        result["errors"].append({"instance_id": inst.id, "error": f"未找到公网 IP {pub_addr} 的 PublicIp 记录，跳过断网"})
-                    break
+                compute, _, _, _ = self._clients(credentials, region)
+                network = self._network_client(credentials, region)
+                instances = compute.list_instances(compartment_id=compartment).data
             except Exception as exc:  # noqa: BLE001
-                result["errors"].append({"instance_id": inst.id, "error": str(exc)[:200]})
+                result["errors"].append({"region": region or "", "error": str(exc)[:200]})
+                continue
+            for inst in instances:
+                if getattr(inst, "lifecycle_state", "") != "RUNNING":
+                    continue
+                if inst.id in protected:
+                    continue
+                if instance_ids and inst.id not in instance_ids:
+                    continue
+                try:
+                    atts = compute.list_vnic_attachments(compartment_id=compartment, instance_id=inst.id).data
+                    for att in atts:
+                        vnic = network.get_vnic(vnic_id=att.vnic_id).data
+                        pub_addr = getattr(vnic, "public_ip", "")
+                        if not pub_addr:
+                            continue
+                        pip = network.get_public_ip_by_ip_address(
+                            oci.core.models.GetPublicIpByIpAddressDetails(ip_address=pub_addr)
+                        ).data
+                        # 记录恢复所需信息（private_ip_id 与 region 用于重新分配公网 IP）
+                        saved_item = {
+                            "instance_id": inst.id,
+                            "vnic_id": att.vnic_id,
+                            "private_ip_id": getattr(pip, "private_ip_id", "") if pip else "",
+                            "old_public_ip": pub_addr,
+                            "region": region or credentials.get("region") or "",
+                        }
+                        if pip and getattr(pip, "id", None):
+                            network.delete_public_ip(public_ip_id=pip.id)
+                            result["cut"].append(inst.id)
+                            result["saved"].append(saved_item)
+                            emit("warning", f"流量断网：已移除 {inst.display_name} 的公网 IP {pub_addr}", provider=self.type)
+                        else:
+                            result["errors"].append({"instance_id": inst.id, "error": f"未找到公网 IP {pub_addr} 的 PublicIp 记录，跳过断网"})
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    result["errors"].append({"instance_id": inst.id, "error": str(exc)[:200]})
         return result
 
     def restore_network(self, credentials: dict[str, Any], saved: list[dict]) -> dict:
-        """恢复网络：按 saved 里的 private_ip_id 重新分配临时公网 IP。"""
+        """恢复网络：按 saved 里的 private_ip_id 和 region 重新分配临时公网 IP。"""
         import oci
 
-        signer = oci.signer.Signer(
-            credentials["tenancy_ocid"], credentials["user_ocid"], credentials["fingerprint"], "",
-            credentials.get("private_key_passphrase") or None,
-            private_key_content=credentials["private_key"],
-        )
-        region = credentials.get("region")
-        cfg = {"region": region, "user": credentials["user_ocid"],
-               "tenancy": credentials["tenancy_ocid"], "fingerprint": credentials["fingerprint"], "key_file": ""}
-        network = oci.core.VirtualNetworkClient(cfg, signer=signer)
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
-        result: dict = {"restored": [], "errors": []}
+        clients_by_region: dict[str, Any] = {}
+        result: dict = {"restored": [], "errors": [], "restored_ids": []}
         for item in saved:
             pip_id = item.get("private_ip_id")
             if not pip_id:
                 continue
+            region = item.get("region") or credentials.get("region") or ""
+            if region not in clients_by_region:
+                clients_by_region[region] = self._network_client(credentials, region or None)
+            network = clients_by_region[region]
             try:
                 details = oci.core.models.CreatePublicIpDetails(
                     compartment_id=compartment,
@@ -1202,7 +1291,8 @@ class OracleProvider(BaseProvider):
                 )
                 resp = network.create_public_ip(create_public_ip_details=details)
                 result["restored"].append({"instance_id": item.get("instance_id"), "public_ip": resp.data.ip_address})
+                result["restored_ids"].append(pip_id)
                 emit("success", f"流量恢复：{item.get('instance_id')} 新公网 IP {resp.data.ip_address}", provider=self.type)
             except Exception as exc:  # noqa: BLE001
-                result["errors"].append({"instance_id": item.get("instance_id"), "error": str(exc)[:200]})
+                result["errors"].append({"instance_id": item.get("instance_id"), "private_ip_id": pip_id, "error": str(exc)[:200]})
         return result
