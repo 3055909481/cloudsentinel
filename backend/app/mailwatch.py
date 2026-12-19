@@ -66,10 +66,17 @@ _last_emitted_status: str | None = None  # 仅在状态实质变化时 emit，�
 
 
 def _status_emit(status: str, message: str) -> None:
-    """状态发生实质变化时才写事件，避免每分钟重复刷屏。"""
+    """状态发生实质变化时才写事件，避免每分钟重复刷屏。
+
+    级别约定：
+      - ok / backoff / busy / skipped → info（正常流程或临时跳过）
+      - error → warning：长连接被服务端空闲断开（Connection reset）是预期现象，
+        会自动重连，属可恢复的临时故障，不该用「告警」红；真正的红色告警
+        只留给「邮件命中超支」（见 check_mail 里独立的 emit("danger", ...)）。
+    """
     global _last_emitted_status
     if status != _last_emitted_status:
-        level = "info" if status == "ok" else ("warning" if status in ("backoff", "busy", "skipped") else "danger")
+        level = "warning" if status == "error" else "info"
         emit(level, f"邮箱监控状态：{message}", provider="mailwatch",
              data={"status": status, "detail": dict(_status, last_check=None, last_success=None, backoff_until=None)})
         _last_emitted_status = status
@@ -340,6 +347,7 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     长连接策略：只在首次、配置变化、连接断开或超过 SESSION_MAX_AGE 时重新 LOGIN，
     其余轮次复用同一连接，从根本上避免 163/QQ 的「短时间重复登录」限流。
     """
+    global _consecutive_login_failures
     now = time.monotonic()
     conn = _session.get("conn")
 
@@ -358,13 +366,17 @@ def _ensure_session(host: str, port: int, user: str, password: str, use_ssl: boo
     def _factory():
         return imaplib.IMAP4_SSL(host, port, timeout=30) if use_ssl else imaplib.IMAP4(host, port, timeout=30)
 
+    was_error = _last_emitted_status == "error"  # 是否从断连中恢复
     new_conn = _login(_factory, user, password)  # 单次登录，失败即抛
     _session["conn"] = new_conn
     _session["key"] = key
     _session["seen_uids"] = set()  # 新会话重建基线，历史邮件不触发
     _session["connected_at"] = now
     _session["retry_after"] = 0.0
-    emit("info", f"邮箱长连接已建立（{host}），后续用 NOOP 保活，不再每分钟登录", provider="mailwatch")
+    _consecutive_login_failures = 0  # 重连成功，清零失败计数
+    # 从断连恢复时用 info 明确告知，形成「断开→恢复」闭环；首次建立也记一条。
+    prefix = "邮箱长连接已恢复" if was_error else "邮箱长连接已建立"
+    emit("info", f"{prefix}（{host}），后续用 NOOP 保活，不再每分钟登录", provider="mailwatch")
     return new_conn
 
 
@@ -486,8 +498,16 @@ def _check_mail_unlocked() -> dict:
         backoff_sec = skip_rounds * interval
         _skip_until = time.monotonic() + backoff_sec
         _session["retry_after"] = time.monotonic() + 60  # 重连至少间隔 60 秒，避免连续 LOGIN
-        fail_msg = f"邮箱连接异常（第 {_consecutive_login_failures} 次，退避 {backoff_sec // 60} 分钟）：{str(exc)[:160]}"
+        raw = str(exc)
+        # 长连接被服务端空闲断开（Connection reset / EOF）是预期现象，自动重连即可，
+        # 用中性措辞避免用户误以为监控故障；真正需要关注的是连续重连失败。
+        idle_disconnect = any(k in raw.lower() for k in (
+            "connection reset", "connection closed", "eof", "bad file descriptor", "broken pipe",
+        ))
+        kind = "连接被服务端断开（空闲，将自动重连）" if idle_disconnect else "连接异常"
+        fail_msg = (f"邮箱{kind}（第 {_consecutive_login_failures} 次，"
+                    f"{backoff_sec // 60} 分钟后重试）：{raw[:160]}")
         _status.update(last_status="error", last_message=fail_msg,
                        backoff_until=datetime.now() + timedelta(seconds=backoff_sec))
         _status_emit("error", fail_msg)
-        return {"status": "error", "error": str(exc)[:200], "backoff_rounds": skip_rounds}
+        return {"status": "error", "error": raw[:200], "backoff_rounds": skip_rounds}
