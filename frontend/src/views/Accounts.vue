@@ -13,12 +13,12 @@
         <thead><tr><th>名称</th><th>平台</th><th>状态</th><th>凭证字段</th><th>备注</th><th style="text-align:right">操作</th></tr></thead>
         <tbody>
           <tr v-for="a in accounts" :key="a.id">
-            <td style="font-weight: 500">{{ a.name }}</td>
-            <td><span class="badge info">{{ providerLabel(a.provider) }}</span></td>
-            <td><span class="badge" :class="a.enabled ? 'success' : 'muted'">{{ a.enabled ? '启用' : '停用' }}</span></td>
-            <td class="muted">{{ (a.credential_keys || []).join(', ') || '—' }}</td>
-            <td class="muted">{{ a.note || '—' }}</td>
-            <td>
+            <td data-label="名称" style="font-weight: 500">{{ a.name }}</td>
+            <td data-label="平台"><span class="badge info">{{ providerLabel(a.provider) }}</span></td>
+            <td data-label="状态"><span class="badge" :class="a.enabled ? 'success' : 'muted'">{{ a.enabled ? '启用' : '停用' }}</span></td>
+            <td data-label="凭证字段" class="muted">{{ (a.credential_keys || []).join(', ') || '—' }}</td>
+            <td data-label="备注" class="muted">{{ a.note || '—' }}</td>
+            <td data-label="操作">
               <div class="row gap" style="justify-content: flex-end">
                 <button v-if="a.provider === 'oracle'" :disabled="diagnosingId === a.id" @click="doDiagnose(a)">{{ diagnosingId === a.id ? '诊断中…' : '诊断费用' }}</button>
                 <button @click="openEdit(a)">编辑</button>

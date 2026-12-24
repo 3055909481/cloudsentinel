@@ -99,24 +99,24 @@
         </thead>
         <tbody>
           <tr v-for="m in rows" :key="m.account_id + '-' + m.id">
-            <td>
+            <td data-label="实例名称">
               <div style="font-weight: 500">{{ m.display_name || m.id.slice(-12) }}</div>
               <div class="muted" style="font-size: 11px; margin-top: 3px">{{ m.account }}</div>
               <span v-if="m.acquired_by_panel" class="badge success" style="margin-top:4px;font-size:10px">本面板抢占</span>
             </td>
-            <td>
+            <td data-label="规格">
               <div>{{ specLabel(m) }}</div>
               <div v-if="m.ocpu" class="muted" style="font-size: 11px; margin-top: 3px">{{ m.ocpu }}C / {{ m.memory_gb }}G</div>
             </td>
-            <td><span class="badge" :class="stateClass(m.lifecycle_state)">{{ m.lifecycle_state }}</span></td>
-            <td>
+            <td data-label="状态"><span class="badge" :class="stateClass(m.lifecycle_state)">{{ m.lifecycle_state }}</span></td>
+            <td data-label="公网 IP">
               <span v-if="m.public_ip" style="font-family: monospace">{{ m.public_ip }}</span>
               <span v-else class="muted">—</span>
               <div v-if="m.private_ip" class="muted" style="font-size: 11px; margin-top: 3px">{{ m.private_ip }}</div>
             </td>
-            <td class="muted" style="font-size: 12px">{{ m.region }}<div v-if="m.availability_domain" style="margin-top:3px">{{ m.availability_domain }}</div></td>
-            <td class="muted" style="font-size: 12px">{{ fmtShort(m.time_created) }}</td>
-            <td>
+            <td data-label="区域 / AD" class="muted" style="font-size: 12px">{{ m.region }}<div v-if="m.availability_domain" style="margin-top:3px">{{ m.availability_domain }}</div></td>
+            <td data-label="创建时间" class="muted" style="font-size: 12px">{{ fmtShort(m.time_created) }}</td>
+            <td data-label="操作">
               <div class="row gap" style="justify-content: flex-end; flex-wrap: wrap">
                 <button v-if="m.public_ip" @click="copySsh(m)" title="复制 SSH 登录命令">SSH 命令</button>
                 <template v-for="k in (m.ssh_keys || [])" :key="k.id">
@@ -143,12 +143,12 @@
         <thead><tr><th>名称</th><th>指纹</th><th>公钥</th><th>私钥</th><th>已匹配机器</th><th style="text-align:right">操作</th></tr></thead>
         <tbody>
           <tr v-for="k in keys" :key="k.id">
-            <td style="font-weight:500">{{ k.name }}</td>
-            <td class="muted" style="font-size:11px; font-family:monospace">{{ k.fingerprint }}</td>
-            <td class="muted" style="font-size:11px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">{{ k.public_key }}</td>
-            <td><span class="badge" :class="k.has_private ? 'success' : 'muted'">{{ k.has_private ? '已存' : '无' }}</span></td>
-            <td class="muted" style="font-size:11px">{{ matchedMachineCount(k) }} 台</td>
-            <td>
+            <td data-label="名称" style="font-weight:500">{{ k.name }}</td>
+            <td data-label="指纹" class="muted" style="font-size:11px; font-family:monospace">{{ k.fingerprint }}</td>
+            <td data-label="公钥" class="muted" style="font-size:11px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">{{ k.public_key }}</td>
+            <td data-label="私钥"><span class="badge" :class="k.has_private ? 'success' : 'muted'">{{ k.has_private ? '已存' : '无' }}</span></td>
+            <td data-label="已匹配机器" class="muted" style="font-size:11px">{{ matchedMachineCount(k) }} 台</td>
+            <td data-label="操作">
               <div class="row gap" style="justify-content:flex-end">
                 <button v-if="k.has_private" @click="downloadPriv(k.id)">下载私钥</button>
                 <button @click="downloadPub(k.id)">公钥</button>

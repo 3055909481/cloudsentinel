@@ -62,6 +62,7 @@ onMounted(() => {
 <style scoped>
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
 .login-card { width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 30px; }
+@media (max-width: 480px) { .login-card { padding: 22px 18px; } }
 .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 26px; }
 .brand-mark { width: 42px; height: 42px; border-radius: 11px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 22px; }
 .login-error { color: var(--danger); font-size: 12px; margin-top: 6px; }

@@ -21,21 +21,21 @@
         </thead>
         <tbody>
           <tr v-for="t in tasks" :key="t.id">
-            <td style="font-weight: 500">{{ t.name }}</td>
-            <td>
+            <td data-label="任务名称" style="font-weight: 500">{{ t.name }}</td>
+            <td data-label="平台 / 规格">
               <span class="badge info">{{ providerLabel(t.provider) }}</span>
               <div class="muted" style="font-size: 11px; margin-top: 3px">{{ specLabel(t) }}</div>
             </td>
-            <td>
+            <td data-label="状态">
               <span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span>
               <div v-if="t.cooldown_until && new Date(t.cooldown_until) > now" class="muted" style="font-size:11px;margin-top:3px;color:var(--warning)">
                 {{ (t.consecutive_rate_limits || 0) > 0 ? '限流冷却至' : '随机长休至' }} {{ fmt(t.cooldown_until) }}
               </div>
             </td>
-            <td class="muted">{{ t.interval_sec }}s</td>
-            <td>{{ t.attempts }} / <span style="color: var(--success)">{{ t.wins }}</span></td>
-            <td class="muted">{{ fmt(t.last_run) }}</td>
-            <td>
+            <td data-label="间隔" class="muted">{{ t.interval_sec }}s</td>
+            <td data-label="尝试 / 抢到">{{ t.attempts }} / <span style="color: var(--success)">{{ t.wins }}</span></td>
+            <td data-label="上次运行" class="muted">{{ fmt(t.last_run) }}</td>
+            <td data-label="操作">
               <div class="row gap" style="justify-content: flex-end">
                 <button v-if="t.cooldown_until && new Date(t.cooldown_until) > now" @click="clearCd(t)" title="确认风控已解除后使用">解除冷却</button>
                 <button class="primary" :disabled="runningId === t.id" @click="runNow(t)" title="立即执行一次并显示结果">

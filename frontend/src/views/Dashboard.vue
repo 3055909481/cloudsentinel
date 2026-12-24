@@ -51,14 +51,14 @@
           </thead>
           <tbody>
             <tr v-for="t in d.tasks" :key="t.id">
-              <td>
+              <td data-label="任务">
                 <div style="font-weight: 500">{{ t.name }}</div>
                 <div class="muted" style="font-size: 11px">{{ t.provider }}</div>
               </td>
-              <td><span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span></td>
-              <td>{{ t.attempts }}</td>
-              <td>{{ t.wins }}</td>
-              <td class="muted">{{ fmtTime(t.last_run) }}</td>
+              <td data-label="状态"><span class="badge" :class="statusClass(t)">{{ statusText(t) }}</span></td>
+              <td data-label="尝试">{{ t.attempts }}</td>
+              <td data-label="抢到">{{ t.wins }}</td>
+              <td data-label="上次运行" class="muted">{{ fmtTime(t.last_run) }}</td>
             </tr>
           </tbody>
         </table>

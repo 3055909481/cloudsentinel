@@ -3,13 +3,15 @@
     <router-view @toast="showToast" />
   </div>
   <div v-else class="layout">
-    <aside class="sidebar">
+    <div v-if="menuOpen" class="drawer-mask" @click="menuOpen = false"></div>
+    <aside class="sidebar" :class="{ open: menuOpen }">
       <div class="brand">
         <div class="brand-mark">V</div>
         <div>
           <div class="brand-name">云猎哨兵</div>
           <div class="brand-sub">CloudSentinel<span v-if="version"> · {{ version }}</span></div>
         </div>
+        <button class="drawer-close" aria-label="关闭菜单" @click="menuOpen = false">✕</button>
       </div>
 
       <nav class="nav">
@@ -19,6 +21,7 @@
           :to="item.path"
           class="nav-item"
           :class="{ active: $route.path === item.path }"
+          @click="menuOpen = false"
         >
           <span class="nav-icon" v-html="icons[item.meta.icon]"></span>
           <span>{{ item.meta.title }}</span>
@@ -38,11 +41,17 @@
 
     <main class="main">
       <header class="topbar">
-        <div class="crumb">{{ $route.meta.title }}</div>
+        <div class="topbar-left">
+          <button class="menu-btn" aria-label="打开菜单" @click="menuOpen = !menuOpen">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <div class="crumb">{{ $route.meta.title }}</div>
+          <span v-if="tripped" class="dot danger topbar-alert" title="熔断中"></span>
+        </div>
         <div class="topbar-actions">
-          <span v-if="version" class="badge muted" style="font-size:11px;margin-right:10px">{{ version }}</span>
-          <span class="muted" style="font-size:12px">{{ clock }}</span>
-          <button style="margin-left:12px;font-size:12px" @click="logout">退出</button>
+          <span v-if="version" class="badge muted version-badge" style="font-size:11px">{{ version }}</span>
+          <span class="muted clock-text" style="font-size:12px">{{ clock }}</span>
+          <button class="logout-btn" style="font-size:12px" @click="logout">退出</button>
         </div>
       </header>
       <div class="content">
@@ -55,14 +64,17 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRouter, useRoute } from 'vue-router'
 import { api, setToken, getToken } from './api'
 import { menuItems } from './router'
 
 const router = useRouter()
+const route = useRoute()
 const menu = menuItems()
+const menuOpen = ref(false)
 const tripped = ref(false)
+watch(() => route.fullPath, () => { menuOpen.value = false })
 const version = ref('')
 const theme = ref(localStorage.getItem('theme') || 'dark')
 const clock = ref('')
@@ -128,9 +140,10 @@ onUnmounted(() => {
 .layout { display: flex; min-height: 100%; }
 .sidebar { width: 210px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 18px 16px; border-bottom: 1px solid var(--border); }
-.brand-mark { width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; }
+.brand-mark { width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; flex-shrink: 0; }
 .brand-name { font-weight: 600; font-size: 14px; }
 .brand-sub { color: var(--muted); font-size: 10px; }
+.drawer-close { display: none; margin-left: auto; padding: 4px 8px; }
 .nav { padding: 10px 8px; flex: 1; overflow: auto; }
 .nav-item { display: flex; align-items: center; gap: 11px; padding: 10px 12px; border-radius: 8px; color: var(--muted); font-size: 13px; margin-bottom: 2px; position: relative; }
 .nav-item:hover { background: var(--panel-2); color: var(--fg); }
@@ -142,6 +155,32 @@ onUnmounted(() => {
 .theme-toggle { width: 100%; font-size: 12px; }
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar { height: 56px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 26px; background: var(--panel); }
-.crumb { font-weight: 500; }
-.content { padding: 24px 26px; flex: 1; }
+.topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.topbar-actions { display: flex; align-items: center; }
+.menu-btn, .drawer-mask, .topbar-alert { display: none; }
+.crumb { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.content { padding: 24px 26px; flex: 1; min-width: 0; }
+
+@media (max-width: 768px) {
+  .sidebar {
+    position: fixed;
+    left: 0; top: 0; bottom: 0;
+    width: 250px;
+    height: 100vh;
+    height: 100dvh;
+    z-index: 60;
+    transform: translateX(-100%);
+    transition: transform .22s ease;
+    box-shadow: 4px 0 24px rgba(0,0,0,.35);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .drawer-mask { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 55; }
+  .drawer-close { display: inline-flex; }
+  .menu-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; flex-shrink: 0; }
+  .topbar-alert { display: inline-block; flex-shrink: 0; }
+  .topbar { padding: 0 12px; height: 52px; }
+  .clock-text, .version-badge { display: none; }
+  .logout-btn { padding: 5px 10px; }
+  .content { padding: 14px 12px calc(20px + env(safe-area-inset-bottom)); }
+}
 </style>

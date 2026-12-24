@@ -12,7 +12,7 @@
       <div class="card">
         <h3 class="section-title">SMTP 邮件配置</h3>
         <div class="field"><label>SMTP 服务器</label><input v-model="smtp.host" placeholder="smtp.qq.com" /></div>
-        <div class="grid" style="grid-template-columns: 1fr 1fr; gap: 12px">
+        <div class="grid form-two-col" style="gap: 12px">
           <div class="field"><label>端口</label><input type="number" v-model.number="smtp.port" placeholder="465" /></div>
           <div class="field row-inline">
             <label class="switch" style="margin:0"><input type="checkbox" v-model="smtp.use_ssl" /><span>SSL (465)</span></label>
@@ -28,7 +28,7 @@
       <div class="card">
         <h3 class="section-title">邮箱监控（熔断触发源 B）</h3>
         <div class="field"><label>IMAP 服务器</label><input v-model="imap.host" placeholder="imap.qq.com" /></div>
-        <div class="grid" style="grid-template-columns: 1fr 1fr; gap: 12px">
+        <div class="grid form-two-col" style="gap: 12px">
           <div class="field"><label>端口</label><input type="number" v-model.number="imap.port" placeholder="993" /></div>
           <div class="field row-inline"><label class="switch" style="margin:0"><input type="checkbox" v-model="imap.use_ssl" /><span>SSL</span></label></div>
         </div>
@@ -51,7 +51,7 @@
         <button class="primary" @click="saveChannels">保存推送渠道</button>
       </div>
 
-      <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+      <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 16px">
         <div class="card" style="background: var(--panel-2); padding: 14px">
           <div class="row between" style="margin-bottom: 10px">
             <b>Telegram Bot</b>
