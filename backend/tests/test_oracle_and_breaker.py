@@ -218,3 +218,90 @@ def test_oracle_bandwidth_daily_dedup_and_multi_account_quota(temp_db, monkeypat
         assert result["quota_gb"] == 20480.0
     finally:
         db.close()
+
+
+def test_probe_capacities_matches_by_shape_not_index():
+    """OCI 容量报告不指定 fault_domain 时会按 FD 展开多条，顺序与入参不一致。"""
+    op = OracleProvider()
+
+    class FakeCompute:
+        def create_compute_capacity_report(self, create_compute_capacity_report_details):
+            rows = [
+                # 第一条是 ARM 缺货，若按索引对齐会误判给 AMD
+                SimpleNamespace(
+                    instance_shape="VM.Standard.A1.Flex",
+                    instance_shape_config=SimpleNamespace(ocpus=2.0, memory_in_gbs=12.0),
+                    availability_status="OUT_OF_HOST_CAPACITY",
+                ),
+                SimpleNamespace(
+                    instance_shape="VM.Standard.E2.1.Micro",
+                    instance_shape_config=None,
+                    availability_status="AVAILABLE",
+                ),
+                # 另一 fault domain 的 ARM 有货
+                SimpleNamespace(
+                    instance_shape="VM.Standard.A1.Flex",
+                    instance_shape_config=SimpleNamespace(ocpus=2.0, memory_in_gbs=12.0),
+                    availability_status="AVAILABLE",
+                ),
+            ]
+            return SimpleNamespace(data=SimpleNamespace(shape_availabilities=rows))
+
+    parsed = [op._parse_shape("VM.Standard.E2.1.Micro"), op._parse_shape("A1:2:12")]
+    out = op.probe_capacities(FakeCompute(), "t1", "AD-1", parsed)
+    assert out == {"VM.Standard.E2.1.Micro": "AVAILABLE", "A1:2:12": "AVAILABLE"}
+
+
+def _setup_attempt_probe(monkeypatch, shape: str, *, all_unavailable: bool = True):
+    op = OracleProvider()
+    probed_ads = []
+    launched = []
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[])
+
+        def launch_instance(self, launch_instance_details):
+            launched.append(launch_instance_details.availability_domain)
+            raise RuntimeError("Out of host capacity.")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task: ["AD-1", "AD-2", "AD-3"])
+
+    def fake_probe(compute, tenancy, ad, parsed_list):
+        probed_ads.append(ad)
+        return {
+            p["label"]: ("UNAVAILABLE" if all_unavailable else "UNKNOWN") for p in parsed_list
+        }
+
+    monkeypatch.setattr(op, "probe_capacities", fake_probe)
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task: "subnet-1")
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None: "img-1")
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen: True)
+    task = SimpleNamespace(id=1, name="t-amd", attempts=0, config={"shape": shape, "region": "ap-tokyo-1"})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk", "region": "ap-tokyo-1"}
+    return op, task, creds, probed_ads, launched
+
+
+def test_attempt_scans_all_ads_and_launches_amd_despite_capacity_report(monkeypatch):
+    """AMD 固定规格：轮转探测全部 AD，且不被容量报告一票否决。"""
+    op, task, creds, probed_ads, launched = _setup_attempt_probe(
+        monkeypatch, "VM.Standard.E2.1.Micro", all_unavailable=True
+    )
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert probed_ads == ["AD-1", "AD-2", "AD-3"]
+    assert launched == ["AD-1"], "AMD 固定规格必须保留直接 launch 兜底"
+    assert res.kind == "capacity"
+    assert "ad_statuses" in res.detail
+
+
+def test_attempt_arm_all_unavailable_skips_launch(monkeypatch):
+    """ARM 全部 AD 均报无货时保留省 API 行为，不额外 launch。"""
+    op, task, creds, probed_ads, launched = _setup_attempt_probe(
+        monkeypatch, "A1:2:12", all_unavailable=True
+    )
+    task.config["shape"] = "A1:2:12"
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert probed_ads == ["AD-1", "AD-2", "AD-3"]
+    assert launched == []
+    assert res.in_stock is False

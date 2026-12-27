@@ -532,15 +532,40 @@ class OracleProvider(BaseProvider):
             )
             results = (resp.data.shape_availabilities or [])
             out: dict[str, str] = {}
-            for i, r in enumerate(results):
-                label = labels[i] if i < len(labels) else f"#{i}"
+
+            def _match_label(r) -> str | None:
+                """按 OCI 返回的 shape / shape_config 字段对齐候选，绝不能用列表索引。
+
+                不指定 fault_domain 时，容量报告会按 fault domain 展开为多条记录，
+                数量和顺序都不保证与 shape_availabilities 入参一致，按索引对齐会
+                把 ARM 与 AMD 的状态张冠李戴。
+                """
+                shape = getattr(r, "instance_shape", None)
+                cfg = getattr(r, "instance_shape_config", None)
+                r_ocpu = float(getattr(cfg, "ocpus", 0) or 0) if cfg else 0.0
+                r_mem = float(getattr(cfg, "memory_in_gbs", 0) or 0) if cfg else 0.0
+                for parsed, label in zip(parsed_list, labels):
+                    if shape != parsed["shape"]:
+                        continue
+                    if parsed["ocpu"]:
+                        if (abs(r_ocpu - float(parsed["ocpu"])) > 0.01
+                                or abs(r_mem - float(parsed["mem"])) > 0.01):
+                            continue
+                    return label
+                return None
+
+            for r in results:
+                label = _match_label(r)
+                if label is None:
+                    continue
                 status = (r.availability_status or "UNKNOWN").upper()
+                # 同一规格按 fault domain 展开多条时，任一 fd 有货即视为该 AD 有货
                 if status == "AVAILABLE":
                     out[label] = "AVAILABLE"
-                elif status in ("OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"):
-                    out[label] = "UNAVAILABLE"
                 else:
-                    out[label] = "UNKNOWN"
+                    norm = "UNAVAILABLE" if status in ("OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED") else "UNKNOWN"
+                    if label not in out or (out[label] == "UNKNOWN" and norm == "UNAVAILABLE"):
+                        out[label] = norm
             return out
         except Exception as exc:  # noqa: BLE001 探测失败返回空，交给 launch 兜底
             try:
@@ -634,30 +659,49 @@ class OracleProvider(BaseProvider):
         ads = self._list_ad_names(credentials, task)
         if not ads:
             return AttemptResult(ok=False, message="未找到可用域", kind="fatal")
-        ad = random.choice(ads)
 
-        # 解析全部候选规格，一次批量探测覆盖所有组合（核心优化）
+        # 解析全部候选规格
         shape_keys = self._candidate_shapes(cfg)
         parsed_list = [self._parse_shape(s) for s in shape_keys]
-        # 探测结果 {label: status}；按候选优先级选第一个 AVAILABLE
-        statuses = self.probe_capacities(compute, credentials["tenancy_ocid"], ad, parsed_list)
-
-        chosen = None
-        for parsed in parsed_list:
-            st = statuses.get(parsed["label"], "UNKNOWN")
-            if st == "AVAILABLE":
-                chosen = parsed
+        # 轮转遍历所有 AD：OCI 官方明确 AMD E2.1.Micro 在多 AD 区域只能在
+        # 某一个特定 AD 创建，随机只挑一个 AD 会把命中率稀释到 1/N。
+        rotation = int(getattr(task, "attempts", 0) or 0) % len(ads)
+        ad_order = ads[rotation:] + ads[:rotation]
+        ad_statuses: dict[str, dict[str, str]] = {}
+        available: tuple[str, dict[str, Any]] | None = None
+        for ad in ad_order:
+            statuses = self.probe_capacities(compute, credentials["tenancy_ocid"], ad, parsed_list)
+            ad_statuses[ad] = statuses
+            if not statuses:
+                # 探测接口整体不可用（权限/异常），停止重复调用避免告警刷屏，直接降级 launch
                 break
-        # 探测失败（空结果或全 UNKNOWN）时，降级直接尝试最高优先级规格
-        if chosen is None:
-            if statuses and all(v == "UNAVAILABLE" for v in statuses.values()):
+            for parsed in parsed_list:
+                if statuses.get(parsed["label"]) == "AVAILABLE":
+                    available = (ad, parsed)
+                    break
+            if available:
+                break
+
+        if available:
+            ad, chosen = available
+        else:
+            # 固定规格（AMD E2.1.Micro）不受容量报告一票否决：容量报告是快照且不
+            # 指定 fault_domain，与 launch_instance 的实际可创建性存在时序差，
+            # OCI 官方对 Out of host capacity 的建议是换 AD / 直接重试。
+            has_fixed_shape = any(not p["ocpu"] for p in parsed_list)
+            all_unavailable = bool(ad_statuses) and all(
+                st and all(v == "UNAVAILABLE" for v in st.values())
+                for st in ad_statuses.values()
+            )
+            if all_unavailable and not has_fixed_shape:
                 return AttemptResult(
                     ok=True,
                     in_stock=False,
-                    message=f"{ad} 容量报告：{len(statuses)} 个候选规格均无可用主机",
-                    detail={"ad": ad, "statuses": statuses},
+                    message=f"容量报告：{len(ad_statuses)} 个 AD 均无可用主机",
+                    detail={"ad": ad_order[0], "ad_statuses": ad_statuses, "statuses": ad_statuses[ad_order[0]]},
                     kind="capacity",
                 )
+            ad = next((a for a in ad_order if not ad_statuses.get(a)), ad_order[0])
             chosen = parsed_list[0]
 
         parsed = chosen
@@ -688,7 +732,7 @@ class OracleProvider(BaseProvider):
                 ok=True,
                 in_stock=False,
                 message="免费额度已满（现有实例叠加后超限），跳过创建",
-                detail={"ad": ad, "shape": chosen["label"], "reason": "quota_guard"},
+                detail={"ad": ad, "shape": chosen["label"], "reason": "quota_guard", "ad_statuses": ad_statuses},
                 kind="capacity",
             )
 
@@ -779,7 +823,7 @@ class OracleProvider(BaseProvider):
                 ok=kind in ("capacity", "unknown"),
                 in_stock=False,
                 message=msg[:300],
-                detail={"ad": ad, "kind": kind},
+                detail={"ad": ad, "kind": kind, "ad_statuses": ad_statuses},
                 kind=kind,
                 cooldown_sec=cooldown,
             )
