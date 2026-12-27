@@ -34,6 +34,10 @@ FATAL_MARKERS = (
 )
 # 配额类错误：只针对当前规格，换更小规格可能成功（如 4+24 超租户上限）
 QUOTA_MARKERS = ("limitexceeded", "limit exceeded", "quota")
+# 2026-06 起 Oracle Always Free ARM 额度减半：2 OCPU / 12 GB（1500 OCPU 小时 + 9000 GB 小时）
+FREE_ARM_MAX_OCPU = 2
+FREE_ARM_MAX_MEM_GB = 12
+FREE_AMD_MAX_COUNT = 2
 
 
 def classify_error(msg: str) -> str:
@@ -75,7 +79,7 @@ class OracleProvider(BaseProvider):
             {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
              "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
             {"key": "shape", "label": "单规格（候选为空时生效）", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
-            {"key": "region", "label": "区域 (region)（留空用账号主区域）", "type": "text", "placeholder": "留空则用账号凭证里的 region，如 ap-tokyo-1"},
+            {"key": "region", "label": "区域 (region)（免费规格自动强制主区域）", "type": "text", "placeholder": "留空用账号主区域；填了非主区域时免费规格也会强制 Home Region 防计费"},
             {"key": "availability_domains", "label": "可用域（逗号分隔，留空自动探测）", "type": "text"},
             {"key": "allow_high_spec", "label": "允许高规格 3+18 / 4+24（可能计费）", "type": "switch", "default": False},
             {"key": "subnet_id", "label": "子网 OCID（留空自动探测）", "type": "text"},
@@ -111,7 +115,9 @@ class OracleProvider(BaseProvider):
                 ocpu, mem = int(parts[1]), int(parts[2])
             except ValueError:
                 return False, f"ARM 规格 OCPU/内存必须为数字：{shape}"
-            if ocpu > 2 and not allow_high:
+            if not (1 <= ocpu <= 4):
+                return False, f"ARM OCPU 需在 1~4 之间，实际：{ocpu}"
+            if ocpu > FREE_ARM_MAX_OCPU and not allow_high:
                 return False, "3+18 / 4+24 属高规格（可能计费），请先在任务配置中手动开启 allow_high_spec"
             if mem != ocpu * 6:
                 return False, "ARM 内存需为 OCPU × 6（如 2:12）"
@@ -222,6 +228,8 @@ class OracleProvider(BaseProvider):
         tenancy = credentials["tenancy_ocid"]
         if tenancy in self._home_region_cache:
             return self._home_region_cache[tenancy]
+        if identity is None:
+            return ""
         try:
             subs = identity.list_region_subscriptions(tenancy).data
             # 首选 is_home_region 标记；部分 SDK 版本该字段缺失，回退到
@@ -244,6 +252,33 @@ class OracleProvider(BaseProvider):
                 provider=self.type,
             )
             return ""
+
+    _warned_keys: set[str] = set()
+
+    def _warn_once(self, key: str, level: str, msg: str) -> None:
+        if key in self._warned_keys:
+            return
+        self._warned_keys.add(key)
+        try:
+            emit(level, msg, provider=self.type)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _resolve_home_region(self, identity, credentials: dict[str, Any]) -> str:
+        """解析租户 Home Region：优先凭证显式配置，否则查询 region subscription。"""
+        manual = (credentials.get("home_region") or "").strip()
+        return manual or self._home_region(identity, credentials)
+
+    @staticmethod
+    def _is_free_shape(parsed: dict[str, Any]) -> bool:
+        """判断规格是否属于 Always Free 范围（2026-06 后 ARM 仅 2 OCPU/12GB）。"""
+        shape = parsed.get("shape", "")
+        if shape == "VM.Standard.E2.1.Micro":
+            return True
+        if shape == "VM.Standard.A1.Flex":
+            return (float(parsed.get("ocpu") or 0) <= FREE_ARM_MAX_OCPU
+                    and float(parsed.get("mem") or 0) <= FREE_ARM_MAX_MEM_GB)
+        return False
 
     def diagnose_budget(self, credentials: dict[str, Any]) -> dict:
         """分阶段诊断费用/流量 API，返回每步结果，供面板「诊断」按钮定位 404 根因。
@@ -349,7 +384,7 @@ class OracleProvider(BaseProvider):
     def _compartment(credentials: dict[str, Any], task: Task) -> str:
         return (task.config or {}).get("compartment_id") or credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
 
-    def _list_ad_names(self, credentials: dict[str, Any], task: Task) -> list[str]:
+    def _list_ad_names(self, credentials: dict[str, Any], task: Task, region: str | None = None) -> list[str]:
         raw = (task.config or {}).get("availability_domains") or ""
         if isinstance(raw, str):
             names = [x.strip() for x in re.split(r"[,\s]+", raw) if x.strip()]
@@ -359,7 +394,7 @@ class OracleProvider(BaseProvider):
             names = []
         if names:
             return names
-        _, identity, _, _ = self._clients(credentials, task.config.get("region"))
+        _, identity, _, _ = self._clients(credentials, region or task.config.get("region"))
         ads = identity.list_availability_domains(compartment_id=credentials["tenancy_ocid"]).data
         return [ad.name for ad in ads]
 
@@ -424,12 +459,12 @@ class OracleProvider(BaseProvider):
             pass
         return protected
 
-    def _find_subnet(self, credentials: dict[str, Any], task: Task) -> str | None:
+    def _find_subnet(self, credentials: dict[str, Any], task: Task, region: str | None = None) -> str | None:
         configured = (task.config or {}).get("subnet_id")
         if configured:
             return configured
         # 复用已有子网：从 tenancy 下查找第一个 subnet 所在 VCN
-        network = self._network_client(credentials, task.config.get("region"))
+        network = self._network_client(credentials, region or task.config.get("region"))
         compartment = self._compartment(credentials, task)
         vcns = network.list_vcns(compartment_id=compartment).data
         for vcn in vcns:
@@ -438,13 +473,13 @@ class OracleProvider(BaseProvider):
                 return nets[0].id
         return None
 
-    def _find_image(self, credentials: dict[str, Any], task: Task, arch: str, shape: str | None = None) -> str | None:
+    def _find_image(self, credentials: dict[str, Any], task: Task, arch: str, shape: str | None = None, region: str | None = None) -> str | None:
         configured = (task.config or {}).get("image_id")
         if configured:
             return configured
         import oci
 
-        compute, _, _, _ = self._clients(credentials, task.config.get("region"))
+        compute, _, _, _ = self._clients(credentials, region or task.config.get("region"))
         compartment = self._compartment(credentials, task)
         # 用选中规格的 shape 过滤镜像；未传时回退单规格（兼容旧调用）
         list_shape = shape or (task.config or {}).get("shape")
@@ -585,11 +620,57 @@ class OracleProvider(BaseProvider):
         result = self.probe_capacities(compute, tenancy_ocid, ad, [parsed])
         return result.get(parsed["label"], "UNKNOWN")
 
-    def _within_free_quota(self, compute, compartment: str, chosen: dict[str, Any]) -> bool:
-        """创建前检查免费额度：现有实例 + 目标规格不能叠加超限。
+    _limits_unsupported: set[str] = set()
 
-        - AMD E2.1.Micro：最多 2 台（Always Free 上限）
-        - ARM A1.Flex：普通档总量 ≤ 2 OCPU / 12GB；高规格档（PAYG 免费额度）≤ 4/24
+    def _amd_free_available(self, credentials: dict[str, Any], ad: str | None = None) -> int | None:
+        """查询租户级 AMD 免费机剩余配额（跨区域共享），不支持/无权限时返回 None。"""
+        tenancy = credentials.get("tenancy_ocid") or ""
+        if tenancy in self._limits_unsupported:
+            return None
+        import oci
+
+        try:
+            signer = oci.signer.Signer(
+                tenancy, credentials["user_ocid"], credentials["fingerprint"], "",
+                credentials.get("private_key_passphrase") or None,
+                private_key_content=credentials["private_key"],
+            )
+            cfg = {
+                "region": credentials.get("home_region") or credentials.get("region"),
+                "user": credentials["user_ocid"],
+                "tenancy": tenancy,
+                "fingerprint": credentials["fingerprint"],
+                "key_file": "",
+            }
+            limits = oci.limits.LimitsClient(cfg, signer=signer)
+            attempts = ([{"availability_domain": ad}] if ad else []) + [{}]
+            for kwargs in attempts:
+                try:
+                    data = limits.get_resource_availability(
+                        service_name="compute",
+                        limit_name="standard-e2-micro",
+                        compartment_id=tenancy,
+                        **kwargs,
+                    ).data
+                    return int(data.available)
+                except Exception as exc:  # noqa: BLE001
+                    if "400" in str(exc) or "InvalidParameter" in str(exc):
+                        continue
+                    self._limits_unsupported.add(tenancy)
+                    return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _within_free_quota(
+        self, compute, compartment: str, chosen: dict[str, Any],
+        credentials: dict[str, Any] | None = None, ad: str | None = None,
+    ) -> bool:
+        """创建前兜底检查 Always Free 额度，防止超额产生费用。
+
+        - AMD E2.1.Micro：租户级最多 2 台；优先查 Limits API（跨区域共享），
+          不支持时回退当前区域实例计数。
+        - ARM A1.Flex：2026-06 后免费池 2 OCPU / 12 GB（所有 A1 实例共享）；
+          3+18 / 4+24 属显式付费路径，放行并告警留痕。
         探测异常时返回 True（放行），避免探测故障阻断抢机。
         """
         try:
@@ -597,12 +678,21 @@ class OracleProvider(BaseProvider):
                 i for i in compute.list_instances(compartment_id=compartment).data
                 if getattr(i, "lifecycle_state", "") not in ("TERMINATED", "TERMINATING")
             ]
-            if chosen["arch"] == "x86_64":
+            if chosen["shape"] == "VM.Standard.E2.1.Micro":
+                if credentials:
+                    avail = self._amd_free_available(credentials, ad)
+                    if avail is not None and avail <= 0:
+                        self._warn_once(
+                            f"amd-limit:{credentials.get('tenancy_ocid')}",
+                            "warning",
+                            "租户级 AMD 免费机配额已用尽（Limits API available=0），跳过创建",
+                        )
+                        return False
                 amd_count = sum(
                     1 for i in instances
                     if getattr(i, "shape", "") == "VM.Standard.E2.1.Micro"
                 )
-                if amd_count >= 2:
+                if amd_count >= FREE_AMD_MAX_COUNT:
                     try:
                         emit("warning", f"已有 {amd_count} 台 AMD 免费机，达到 Always Free 上限，跳过", provider=self.type)
                     except Exception:  # noqa: BLE001
@@ -610,30 +700,37 @@ class OracleProvider(BaseProvider):
                     return False
                 return True
 
-            # ARM：累计现有 A1.Flex 的 OCPU / 内存
-            ocpu_used = mem_used = 0.0
-            for i in instances:
-                if getattr(i, "shape", "") != "VM.Standard.A1.Flex":
-                    continue
-                sc = getattr(i, "shape_config", None)
-                ocpu_used += float(getattr(sc, "ocpus", 0) or 0)
-                mem_used += float(getattr(sc, "memory_in_gbs", 0) or 0)
-            target_ocpu = float(chosen.get("ocpu") or 0)
-            target_mem = float(chosen.get("mem") or 0)
-            # PAYG 免费额度统一按 4 OCPU / 24GB（3000 CPU 小时 + 18000 GB 小时）
-            # 所有 A1 实例共享这一个池，不再区分普通档 2/12。
-            limit_ocpu, limit_mem = 4, 24
-            if ocpu_used + target_ocpu > limit_ocpu or mem_used + target_mem > limit_mem:
-                try:
-                    emit(
+            if chosen["shape"] == "VM.Standard.A1.Flex":
+                if not self._is_free_shape(chosen):
+                    self._warn_once(
+                        f"paid-arm:{chosen['label']}",
                         "warning",
-                        f"ARM 免费额度保护：现有 {ocpu_used:g}/{mem_used:g}，"
-                        f"加目标 {target_ocpu:g}/{target_mem:g} 超过上限 {limit_ocpu}/{limit_mem}，跳过",
-                        provider=self.type,
+                        f"规格 {chosen['label']} 超出 2026-06 后 Always Free 2 OCPU/12GB 额度，可能产生费用（已显式开启高规格）",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
-                return False
+                    return True
+                ocpu_used = mem_used = 0.0
+                for i in instances:
+                    if getattr(i, "shape", "") != "VM.Standard.A1.Flex":
+                        continue
+                    sc = getattr(i, "shape_config", None)
+                    ocpu_used += float(getattr(sc, "ocpus", 0) or 0)
+                    mem_used += float(getattr(sc, "memory_in_gbs", 0) or 0)
+                target_ocpu = float(chosen.get("ocpu") or 0)
+                target_mem = float(chosen.get("mem") or 0)
+                if (ocpu_used + target_ocpu > FREE_ARM_MAX_OCPU
+                        or mem_used + target_mem > FREE_ARM_MAX_MEM_GB):
+                    try:
+                        emit(
+                            "warning",
+                            f"ARM 免费额度保护：现有 {ocpu_used:g}/{mem_used:g}，"
+                            f"加目标 {target_ocpu:g}/{target_mem:g} 超过上限 "
+                            f"{FREE_ARM_MAX_OCPU}/{FREE_ARM_MAX_MEM_GB}（2026-06 后减半），跳过",
+                            provider=self.type,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return False
+                return True
             return True
         except Exception:  # noqa: BLE001 探测失败放行，交给后续 launch 兜底
             return True
@@ -651,18 +748,53 @@ class OracleProvider(BaseProvider):
             CreateVnicDetails,
         )
 
-        cfg = task.config
-        region = cfg.get("region")
-        compute, _, _, _ = self._clients(credentials, region)
-        compartment = self._compartment(credentials, task)
-
-        ads = self._list_ad_names(credentials, task)
-        if not ads:
-            return AttemptResult(ok=False, message="未找到可用域", kind="fatal")
-
-        # 解析全部候选规格
+        cfg = dict(task.config or {})
         shape_keys = self._candidate_shapes(cfg)
         parsed_list = [self._parse_shape(s) for s in shape_keys]
+        all_free = all(self._is_free_shape(p) for p in parsed_list)
+        any_free = any(self._is_free_shape(p) for p in parsed_list)
+
+        compute, identity, _, _ = self._clients(credentials, cfg.get("region"))
+        compartment = self._compartment(credentials, task)
+
+        # 费用兜底：Always Free 只能在租户 Home Region 创建，跨区会直接计费。
+        # 免费规格候选一律强制 Home Region；无法识别 Home Region 时拒绝创建。
+        home = self._resolve_home_region(identity, credentials)
+        if all_free:
+            if not home:
+                self._warn_once(
+                    f"home-unknown:{credentials.get('tenancy_ocid')}",
+                    "warning",
+                    "无法确定 Home Region，为防跨区计费已跳过创建；请在账号凭证填写 home_region",
+                )
+                return AttemptResult(
+                    ok=True,
+                    in_stock=False,
+                    message="无法确定 Home Region，为防跨区计费已跳过；请在账号凭证填 home_region",
+                    detail={"reason": "home_region_unknown", "candidates": shape_keys},
+                    kind="capacity",
+                )
+            requested = cfg.get("region")
+            if requested != home:
+                self._warn_once(
+                    f"home-force:{credentials.get('tenancy_ocid')}:{requested}:{home}",
+                    "warning",
+                    f"任务区域 {requested or '(空)'} 非账号主区域 {home}，Always Free 仅主区域免费，已强制使用 {home}",
+                )
+                cfg["region"] = home
+        elif any_free:
+            self._warn_once(
+                f"mixed-paid:{credentials.get('tenancy_ocid')}",
+                "warning",
+                "候选规格含非免费规格（可能产生费用），仅 Home Region 的免费部分受保护",
+            )
+        region = cfg.get("region")
+        if region != (task.config or {}).get("region"):
+            compute, _, _, _ = self._clients(credentials, region)
+
+        ads = self._list_ad_names(credentials, task, region)
+        if not ads:
+            return AttemptResult(ok=False, message="未找到可用域", kind="fatal")
         # 轮转遍历所有 AD：OCI 官方明确 AMD E2.1.Micro 在多 AD 区域只能在
         # 某一个特定 AD 创建，随机只挑一个 AD 会把命中率稀释到 1/N。
         rotation = int(getattr(task, "attempts", 0) or 0) % len(ads)
@@ -702,10 +834,12 @@ class OracleProvider(BaseProvider):
                     kind="capacity",
                 )
             ad = next((a for a in ad_order if not ad_statuses.get(a)), ad_order[0])
-            chosen = parsed_list[0]
+            # 兜底 launch 只从免费候选里按优先级选，避免混选时误打高规格计费
+            fallback_list = [p for p in parsed_list if self._is_free_shape(p)] or parsed_list
+            chosen = fallback_list[0]
 
         parsed = chosen
-        subnet = self._find_subnet(credentials, task)
+        subnet = self._find_subnet(credentials, task, region)
         if not subnet:
             return AttemptResult(
                 ok=False,
@@ -713,7 +847,7 @@ class OracleProvider(BaseProvider):
                 kind="fatal",
             )
         # 镜像按选中规格的架构选择（候选可能混用 ARM/AMD）
-        image = self._find_image(credentials, task, parsed["arch"], parsed["shape"])
+        image = self._find_image(credentials, task, parsed["arch"], parsed["shape"], region)
         if not image:
             return AttemptResult(ok=False, message="未找到匹配的 Ubuntu 镜像，请手动填写 image_id", kind="fatal")
 
@@ -727,7 +861,7 @@ class OracleProvider(BaseProvider):
 
         # 免费额度保护：创建前累计现有实例资源，超过免费上限就不抢，
         # 防止旧机未终止干净时叠加规格导致计费（参考 oracle-watch 实战设计）。
-        if not self._within_free_quota(compute, compartment, chosen):
+        if not self._within_free_quota(compute, compartment, chosen, credentials, ad):
             return AttemptResult(
                 ok=True,
                 in_stock=False,
@@ -1003,21 +1137,27 @@ class OracleProvider(BaseProvider):
         规则（按用户确认的额度模型）：
           - 付费规格实例（非 E2.1.Micro / 非 A1.Flex）→ 产生费用即停对应实例，
             受 stop_paid 开关控制（关闭则只告警不停）。
-          - 免费 ARM（A1.Flex）→ 所有 A1 共享 4 OCPU / 24GB 池；超额计费时，
-            按创建时间倒序停最新的 ARM，直到回到额度内。保留先抢到的旧机。
+          - 免费 ARM（A1.Flex，仅 Home Region）→ 所有 A1 共享 2 OCPU / 12GB 池
+            （2026-06 后减半）；超额计费时按创建时间倒序停最新的 ARM，直到回到额度内。
+            非 Home Region 的 A1.Flex 属付费规格，按付费规则处理。
           - 免费 AMD（E2.1.Micro）→ 单独算、不占 ARM 池，始终保留不动。
         只停不删，跳过保护名单，覆盖多区域；DRY_RUN 由调用方统一处理。
         """
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
         protected = self._protected_ids(credentials, account_id)
+        try:
+            _, identity, _, _ = self._clients(credentials)
+            home = self._resolve_home_region(identity, credentials)
+        except Exception:  # noqa: BLE001
+            home = ""
 
-        instances_with_client: list[tuple[Any, Any]] = []
+        instances_with_client: list[tuple[Any, Any, str | None]] = []
         for region in self._regions_for(credentials):
             try:
                 compute, _, _, _ = self._clients(credentials, region)
                 for i in compute.list_instances(compartment_id=compartment).data:
                     if getattr(i, "lifecycle_state", "") == "RUNNING" and i.id not in protected:
-                        instances_with_client.append((i, compute))
+                        instances_with_client.append((i, compute, region))
             except Exception as exc:  # noqa: BLE001
                 emit("danger", f"列举实例失败（{region or '默认'}）：{str(exc)[:200]}", provider=self.type)
 
@@ -1047,26 +1187,36 @@ class OracleProvider(BaseProvider):
             "amd_kept": 0, "arm_ocpu": 0.0, "arm_mem": 0.0, "stop_paid": stop_paid,
         }
 
+        def is_free_arm(i, region):
+            if shape_of(i) != "VM.Standard.A1.Flex":
+                return False
+            if not home:
+                return True  # 无法识别 home region 时保守按免费池处理
+            return region == home or (region is None and not credentials.get("region"))
+
         # 1) 付费规格：存在即计费，停对应实例（开关控制）
-        paid = [(i, c) for i, c in instances_with_client if shape_of(i) not in ("VM.Standard.E2.1.Micro", "VM.Standard.A1.Flex")]
+        paid = [
+            (i, c) for i, c, r in instances_with_client
+            if shape_of(i) != "VM.Standard.E2.1.Micro" and not is_free_arm(i, r)
+        ]
         for i, c in paid:
             if stop_paid:
                 do_stop(i, c, result["paid_stopped"])
             else:
                 result["paid_kept"].append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
 
-        # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到 4/24 为止
-        arms = [(i, c) for i, c in instances_with_client if shape_of(i) == "VM.Standard.A1.Flex"]
+        # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到 2/12 为止
+        arms = [(i, c) for i, c, r in instances_with_client if is_free_arm(i, r)]
         ocpu, mem = arm_usage(arms)
         result["arm_ocpu"], result["arm_mem"] = round(ocpu, 2), round(mem, 2)
-        if ocpu > 4 or mem > 24:
+        if ocpu > FREE_ARM_MAX_OCPU or mem > FREE_ARM_MAX_MEM_GB:
             arms_sorted = sorted(
                 arms,
                 key=lambda x: (getattr(x[0], "time_created", None) or datetime.min.replace(tzinfo=timezone.utc)),
                 reverse=True,
             )
             for i, c in arms_sorted:
-                if ocpu <= 4 and mem <= 24:
+                if ocpu <= FREE_ARM_MAX_OCPU and mem <= FREE_ARM_MAX_MEM_GB:
                     break
                 sc = getattr(i, "shape_config", None)
                 i_ocpu = float(getattr(sc, "ocpus", 0) or 0)
@@ -1077,7 +1227,7 @@ class OracleProvider(BaseProvider):
             result["arm_ocpu"], result["arm_mem"] = round(max(0, ocpu), 2), round(max(0, mem), 2)
 
         # 3) AMD 免费：保留不动
-        result["amd_kept"] = sum(1 for i, _ in instances_with_client if shape_of(i) == "VM.Standard.E2.1.Micro")
+        result["amd_kept"] = sum(1 for i, _, _ in instances_with_client if shape_of(i) == "VM.Standard.E2.1.Micro")
         return result
 
     def list_instances(self, credentials: dict[str, Any], region: str | None = None) -> list[dict[str, Any]]:

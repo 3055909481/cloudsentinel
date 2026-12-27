@@ -71,7 +71,7 @@
             <div class="field"><label>Tenancy OCID</label><input v-model="cred.tenancy_ocid" /></div>
             <div class="field"><label>API Key Fingerprint</label><input v-model="cred.fingerprint" /></div>
             <div class="field"><label>Region（抢机区域）</label><input v-model="cred.region" placeholder="ap-tokyo-1" /></div>
-            <div class="field"><label>Home Region（可选，查费用/流量用）</label><input v-model="cred.home_region" placeholder="留空自动识别，404 时手动填如 us-ashburn-1" /><div class="hint">OCI 费用/流量数据只在租户 Home Region 提供；自动识别失败时手动填写。</div></div>
+            <div class="field"><label>Home Region（主区域，免费机抢机与查账用）</label><input v-model="cred.home_region" placeholder="留空自动识别，识别失败时手动填如 us-ashburn-1" /><div class="hint">Always Free 抢机与费用/流量查询都只在租户 Home Region 提供；免费规格会自动强制切到主区域，识别不到主区域时拒绝创建以防跨区计费。</div></div>
             <div class="field"><label>Private Key (PEM)</label><textarea rows="4" v-model="cred.private_key" placeholder="-----BEGIN RSA PRIVATE KEY-----..."></textarea></div>
             <div class="field"><label>Compartment OCID（可选）</label><input v-model="cred.compartment_ocid" /></div>
             <div class="field"><label>SSH 公钥（可选）</label><input v-model="cred.ssh_public_key" /></div>

@@ -163,12 +163,13 @@ def test_oracle_attempt_does_not_leak_ssh_key_on_failure(temp_db, monkeypatch):
             raise RuntimeError("Out of host capacity.")
 
     monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeComputeFail(), None, None, None))
-    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task: ["AD-1"])
-    monkeypatch.setattr(op, "_find_subnet", lambda creds, task: "subnet-1")
-    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None: "img-1")
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task, region=None: ["AD-1"])
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: "subnet-1")
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: "img-1")
 
     task = SimpleNamespace(id=1, name="t-arm", config={"shape": "A1:2:12", "region": "ap-tokyo-1"})
-    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk", "region": "ap-tokyo-1"}
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
+             "region": "ap-tokyo-1", "home_region": "ap-tokyo-1"}
 
     res = op.attempt(task, SimpleNamespace(id=1), creds)
     assert res.won is False
@@ -266,7 +267,7 @@ def _setup_attempt_probe(monkeypatch, shape: str, *, all_unavailable: bool = Tru
             raise RuntimeError("Out of host capacity.")
 
     monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
-    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task: ["AD-1", "AD-2", "AD-3"])
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task, region=None: ["AD-1", "AD-2", "AD-3"])
 
     def fake_probe(compute, tenancy, ad, parsed_list):
         probed_ads.append(ad)
@@ -275,11 +276,12 @@ def _setup_attempt_probe(monkeypatch, shape: str, *, all_unavailable: bool = Tru
         }
 
     monkeypatch.setattr(op, "probe_capacities", fake_probe)
-    monkeypatch.setattr(op, "_find_subnet", lambda creds, task: "subnet-1")
-    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None: "img-1")
-    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen: True)
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: "subnet-1")
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: "img-1")
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
     task = SimpleNamespace(id=1, name="t-amd", attempts=0, config={"shape": shape, "region": "ap-tokyo-1"})
-    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk", "region": "ap-tokyo-1"}
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
+             "region": "ap-tokyo-1", "home_region": "ap-tokyo-1"}
     return op, task, creds, probed_ads, launched
 
 
@@ -305,3 +307,130 @@ def test_attempt_arm_all_unavailable_skips_launch(monkeypatch):
     assert probed_ads == ["AD-1", "AD-2", "AD-3"]
     assert launched == []
     assert res.in_stock is False
+
+
+def test_probe_capacities_distinguishes_multiple_a1_shapes():
+    """A1 多档混探时按 OCPU/内存区分，不能串位。"""
+    op = OracleProvider()
+    rows = [
+        SimpleNamespace(instance_shape="VM.Standard.A1.Flex",
+                        instance_shape_config=SimpleNamespace(ocpus=1.0, memory_in_gbs=6.0),
+                        availability_status="AVAILABLE"),
+        SimpleNamespace(instance_shape="VM.Standard.A1.Flex",
+                        instance_shape_config=SimpleNamespace(ocpus=2.0, memory_in_gbs=12.0),
+                        availability_status="OUT_OF_HOST_CAPACITY"),
+        SimpleNamespace(instance_shape="VM.Standard.A1.Flex",
+                        instance_shape_config=SimpleNamespace(ocpus=4.0, memory_in_gbs=24.0),
+                        availability_status="AVAILABLE"),
+    ]
+
+    class FakeCompute:
+        def create_compute_capacity_report(self, create_compute_capacity_report_details):
+            return SimpleNamespace(data=SimpleNamespace(shape_availabilities=rows))
+
+    parsed = [op._parse_shape(s) for s in ("A1:1:6", "A1:2:12", "A1:4:24")]
+    assert op.probe_capacities(FakeCompute(), "t1", "AD-1", parsed) == {
+        "A1:1:6": "AVAILABLE", "A1:2:12": "UNAVAILABLE", "A1:4:24": "AVAILABLE",
+    }
+
+
+def test_attempt_forces_home_region_for_free_shapes(temp_db, monkeypatch):
+    """免费规格任务配了非主区域时强制切回 Home Region，避免跨区计费。"""
+    op = OracleProvider()
+    seen_regions = []
+    launched = []
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[])
+
+        def launch_instance(self, launch_instance_details):
+            launched.append(launch_instance_details)
+            return SimpleNamespace(data=SimpleNamespace(id="inst-new"))
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task, region=None: (seen_regions.append(("ad", region)), ["AD-1"])[1])
+    monkeypatch.setattr(op, "probe_capacities", lambda compute, tenancy, ad, parsed_list: {})
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: (seen_regions.append(("subnet", region)), "subnet-1")[1])
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: (seen_regions.append(("image", region)), "img-1")[1])
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
+
+    task = SimpleNamespace(id=1, name="amd", attempts=0,
+                           config={"shape": "VM.Standard.E2.1.Micro", "region": "ap-tokyo-1"})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
+             "region": "ap-tokyo-1", "home_region": "us-ashburn-1"}
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert res.won is True
+    assert res.acquisition["region"] == "us-ashburn-1"
+    assert all(r == "us-ashburn-1" for _, r in seen_regions), seen_regions
+
+
+def test_attempt_refuses_free_when_home_region_unknown(monkeypatch):
+    """无法识别 Home Region 时拒绝创建免费规格，防止跨区计费。"""
+    op = OracleProvider()
+    launched = []
+
+    class FakeCompute:
+        def launch_instance(self, launch_instance_details):
+            launched.append(launch_instance_details)
+            raise RuntimeError("should not launch")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    monkeypatch.setattr(op, "_home_region", lambda identity, creds: "")
+    task = SimpleNamespace(id=1, name="amd", attempts=0,
+                           config={"shape": "VM.Standard.E2.1.Micro", "region": "ap-tokyo-1"})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
+             "region": "ap-tokyo-1"}
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert res.won is False
+    assert launched == []
+    assert res.detail.get("reason") == "home_region_unknown"
+
+
+def test_within_free_quota_arm_limit_is_2_12():
+    """2026-06 后 ARM 免费池上限 2 OCPU / 12GB，超限必须拦截。"""
+    op = OracleProvider()
+    inst = SimpleNamespace(
+        shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING",
+        shape_config=SimpleNamespace(ocpus=2, memory_in_gbs=12),
+    )
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[inst])
+
+    assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:1:6")) is False
+    assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:2:12")) is False
+
+
+def test_fallback_launch_prefers_free_shape_in_mixed_candidates(monkeypatch):
+    """混选高规格与免费规格时，兜底 launch 只能选免费规格。"""
+    op = OracleProvider()
+    launched_shapes = []
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[])
+
+        def launch_instance(self, launch_instance_details):
+            sc = launch_instance_details.shape_config
+            launched_shapes.append((launch_instance_details.shape, int(sc.ocpus) if sc else None))
+            raise RuntimeError("Out of host capacity.")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    monkeypatch.setattr(op, "_list_ad_names", lambda creds, task, region=None: ["AD-1"])
+    monkeypatch.setattr(op, "probe_capacities", lambda compute, tenancy, ad, parsed_list: {
+        p["label"]: "UNAVAILABLE" for p in parsed_list
+    })
+    monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: "subnet-1")
+    monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: "img-1")
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
+
+    task = SimpleNamespace(id=1, name="mixed", attempts=0, config={
+        "candidates": "A1:4:24,A1:2:12,VM.Standard.E2.1.Micro",
+        "allow_high_spec": True, "region": "us-ashburn-1",
+    })
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
+             "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    op.attempt(task, SimpleNamespace(id=1), creds)
+    assert launched_shapes == [("VM.Standard.A1.Flex", 2)]  # A1:2:12，而非 A1:4:24
