@@ -83,6 +83,25 @@ def brief_error(raw: str) -> str:
     return s[:300]
 
 
+def friendly_error(raw: str, ad: str = "") -> str:
+    """把 OCI 错误转成易读中文；原始返回保留在 detail.raw_error。"""
+    s = brief_error(raw)
+    low = s.lower()
+    where = f"{ad} " if ad else ""
+    if "out of host capacity" in low or "outofhostcapacity" in low:
+        return f"{where}无可用主机（容量不足，等待释放后重试）"
+    if "too many requests" in low or "429" in low or "rate limit" in low:
+        return f"{where}OCI 接口限流，进入冷却等待"
+    if "limit exceeded" in low or "limitexceeded" in low or "quota" in low:
+        return f"{where}租户配额超限，请检查免费额度"
+    if any(k in low for k in ("notauthorized", "not authorized", "not authenticated",
+                              "invalidparameter", "invalid parameter")):
+        return f"{where}凭证或参数错误，请检查账号配置"
+    if any(k in low for k in ("timed out", "timeout", "connection reset", "connection error")):
+        return f"{where}网络请求异常，稍后自动重试"
+    return s
+
+
 class OracleProvider(BaseProvider):
     type = "oracle"
     label = "Oracle Cloud · 免费机 / PAYG"
@@ -867,7 +886,7 @@ class OracleProvider(BaseProvider):
                 return AttemptResult(
                     ok=True,
                     in_stock=False,
-                    message=f"容量报告：{len(ad_statuses)} 个 AD 均无可用主机",
+                    message=f"{ad_order[0]} 容量报告：{len(ad_statuses)} 个 AD 均无可用主机",
                     detail={"ad": ad_order[0], "ad_statuses": ad_statuses, "statuses": ad_statuses[ad_order[0]]},
                     kind="capacity",
                 )
@@ -989,8 +1008,8 @@ class OracleProvider(BaseProvider):
             )
         except Exception as exc:  # noqa: BLE001
             raw = str(exc)
-            msg = brief_error(raw)
-            kind = classify_error(raw + " " + msg)
+            msg = friendly_error(raw, ad)
+            kind = classify_error(raw + " " + brief_error(raw))
             cooldown = self.RATE_LIMIT_COOLDOWN if kind == "rate_limit" else 0
             return AttemptResult(
                 ok=kind in ("capacity", "unknown"),

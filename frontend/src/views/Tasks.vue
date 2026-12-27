@@ -322,13 +322,20 @@ function runStatus(r) { return RESULT_TEXT[r.status] || r.status || '未知' }
 function brief(msg) {
   const s = String(msg || '').trim()
   if (!s) return '—'
+  let core = s
   if (s.startsWith('{')) {
     const m = s.match(/['"]message['"]\s*:\s*['"]([^'"]+)['"]/)
     const st = s.match(/['"]status['"]\s*:\s*(\d+)/)
     const cd = s.match(/['"]code['"]\s*:\s*['"]([^'"]+)['"]/)
-    if (m) return [st && st[1], cd && cd[1], m[1]].filter(Boolean).join(' ') + ' …'
+    if (m) core = [st && st[1], cd && cd[1], m[1]].filter(Boolean).join(' ')
   }
-  return s.length > 160 ? s.slice(0, 160) + '…' : s
+  const low = core.toLowerCase()
+  if (low.includes('out of host capacity') || low.includes('outofhostcapacity')) return '无可用主机（容量不足，等待释放后重试）'
+  if (low.includes('too many requests') || /\b429\b/.test(core) || low.includes('rate limit')) return 'OCI 接口限流，进入冷却等待'
+  if (low.includes('limit exceeded') || low.includes('limitexceeded') || low.includes('quota')) return '租户配额超限，请检查免费额度'
+  if (['notauthorized', 'not authorized', 'not authenticated', 'invalidparameter', 'invalid parameter'].some(k => low.includes(k))) return '凭证或参数错误，请检查账号配置'
+  if (['timed out', 'timeout', 'connection reset', 'connection error'].some(k => low.includes(k))) return '网络请求异常，稍后自动重试'
+  return core.length > 160 ? core.slice(0, 160) + '…' : core
 }
 function runBadge(r) {
   if (r.status === 'won' || r.status === 'in_stock' || r.status === 'no_stock') return 'success'

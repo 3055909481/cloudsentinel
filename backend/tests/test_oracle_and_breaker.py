@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from app import bandwidth_policy, breaker, cloudstate
 from app.models import Account, BreakerState, Setting, SshKey, Task
-from app.providers.oracle import OracleProvider, brief_error
+from app.providers.oracle import OracleProvider, brief_error, friendly_error
 from app.security import encrypt_json
 
 
@@ -452,3 +452,14 @@ def test_brief_error_extracts_oci_service_error():
         "500 InternalError Out of host capacity."
     )
     assert brief_error("普通错误") == "普通错误"
+
+
+def test_friendly_error_describes_in_plain_chinese():
+    raw = ("{'target_service': 'compute', 'status': 500, 'code': 'InternalError', "
+           "'opc-request-id': 'EEFF61F4878145768936A5B13E20FB5B', "
+           "'message': 'Out of host capacity.', 'operation_name': 'launch_instance'}")
+    assert friendly_error(raw) == "无可用主机（容量不足，等待释放后重试）"
+    assert friendly_error(raw, "OTRyAP-OSAKA-1-AD-1") == "OTRyAP-OSAKA-1-AD-1 无可用主机（容量不足，等待释放后重试）"
+    assert friendly_error("{'status': 429, 'message': 'Too many requests'}") == "OCI 接口限流，进入冷却等待"
+    assert friendly_error("{'status': 400, 'code': 'LimitExceeded', 'message': 'Service limit exceeded'}") == "租户配额超限，请检查免费额度"
+    assert friendly_error("普通中文提示") == "普通中文提示"
