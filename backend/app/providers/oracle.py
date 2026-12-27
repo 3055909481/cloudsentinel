@@ -123,10 +123,8 @@ class OracleProvider(BaseProvider):
                 return False, "ARM 内存需为 OCPU × 6（如 2:12）"
         return True, ""
 
-    def validate(self, config: dict[str, Any]) -> tuple[bool, str]:
-        shapes = self._candidate_shapes(config)
-        if not shapes:
-            return False, "请选择规格或填写候选规格"
+    def _allow_high_spec(self, config: dict[str, Any]) -> bool:
+        """高规格/PAYG 开关：任务级 allow_high_spec、全局设置或环境变量任一开启即为 True。"""
         db_allow_high = False
         try:
             from ..database import SessionLocal
@@ -142,7 +140,19 @@ class OracleProvider(BaseProvider):
                 db.close()
         except Exception:  # noqa: BLE001
             pass
-        allow_high = bool(config.get("allow_high_spec")) or db_allow_high or ARM_ALLOW_HIGH_SPEC
+        return bool(config.get("allow_high_spec")) or db_allow_high or ARM_ALLOW_HIGH_SPEC
+
+    @staticmethod
+    def _free_arm_limits(allow_high: bool) -> tuple[int, int]:
+        """ARM 免费额度：PAYG 开启时 3000 OCPU 小时 + 18000 GB 小时 ≈ 4/24；
+        未开启（Always Free）1500 OCPU 小时 + 9000 GB 小时 ≈ 2/12。"""
+        return (4, 24) if allow_high else (2, 12)
+
+    def validate(self, config: dict[str, Any]) -> tuple[bool, str]:
+        shapes = self._candidate_shapes(config)
+        if not shapes:
+            return False, "请选择规格或填写候选规格"
+        allow_high = self._allow_high_spec(config)
         for shape in shapes:
             ok, err = self._validate_shape(shape, allow_high)
             if not ok:
@@ -269,15 +279,15 @@ class OracleProvider(BaseProvider):
         manual = (credentials.get("home_region") or "").strip()
         return manual or self._home_region(identity, credentials)
 
-    @staticmethod
-    def _is_free_shape(parsed: dict[str, Any]) -> bool:
-        """判断规格是否属于 Always Free 范围（2026-06 后 ARM 仅 2 OCPU/12GB）。"""
+    def _is_free_shape(self, parsed: dict[str, Any], allow_high: bool = False) -> bool:
+        """判断规格是否落在免费额度内：PAYG 开关开启按 4/24，否则按 2/12。"""
         shape = parsed.get("shape", "")
         if shape == "VM.Standard.E2.1.Micro":
             return True
         if shape == "VM.Standard.A1.Flex":
-            return (float(parsed.get("ocpu") or 0) <= FREE_ARM_MAX_OCPU
-                    and float(parsed.get("mem") or 0) <= FREE_ARM_MAX_MEM_GB)
+            limit_ocpu, limit_mem = self._free_arm_limits(allow_high)
+            return (float(parsed.get("ocpu") or 0) <= limit_ocpu
+                    and float(parsed.get("mem") or 0) <= limit_mem)
         return False
 
     def diagnose_budget(self, credentials: dict[str, Any]) -> dict:
@@ -664,13 +674,14 @@ class OracleProvider(BaseProvider):
     def _within_free_quota(
         self, compute, compartment: str, chosen: dict[str, Any],
         credentials: dict[str, Any] | None = None, ad: str | None = None,
+        allow_high: bool = False,
     ) -> bool:
-        """创建前兜底检查 Always Free 额度，防止超额产生费用。
+        """创建前兜底检查免费额度，防止超额产生费用。
 
         - AMD E2.1.Micro：租户级最多 2 台；优先查 Limits API（跨区域共享），
           不支持时回退当前区域实例计数。
-        - ARM A1.Flex：2026-06 后免费池 2 OCPU / 12 GB（所有 A1 实例共享）；
-          3+18 / 4+24 属显式付费路径，放行并告警留痕。
+        - ARM A1.Flex：PAYG 开关开启按 4 OCPU / 24 GB（3000+18000 小时），
+          未开启按 2 OCPU / 12 GB（1500+9000 小时）；超出该额度的规格属显式付费路径。
         探测异常时返回 True（放行），避免探测故障阻断抢机。
         """
         try:
@@ -701,11 +712,12 @@ class OracleProvider(BaseProvider):
                 return True
 
             if chosen["shape"] == "VM.Standard.A1.Flex":
-                if not self._is_free_shape(chosen):
+                limit_ocpu, limit_mem = self._free_arm_limits(allow_high)
+                if not self._is_free_shape(chosen, allow_high):
                     self._warn_once(
                         f"paid-arm:{chosen['label']}",
                         "warning",
-                        f"规格 {chosen['label']} 超出 2026-06 后 Always Free 2 OCPU/12GB 额度，可能产生费用（已显式开启高规格）",
+                        f"规格 {chosen['label']} 超出当前免费额度 {limit_ocpu}/{limit_mem}，可能产生费用（已显式开启高规格）",
                     )
                     return True
                 ocpu_used = mem_used = 0.0
@@ -717,14 +729,13 @@ class OracleProvider(BaseProvider):
                     mem_used += float(getattr(sc, "memory_in_gbs", 0) or 0)
                 target_ocpu = float(chosen.get("ocpu") or 0)
                 target_mem = float(chosen.get("mem") or 0)
-                if (ocpu_used + target_ocpu > FREE_ARM_MAX_OCPU
-                        or mem_used + target_mem > FREE_ARM_MAX_MEM_GB):
+                if (ocpu_used + target_ocpu > limit_ocpu
+                        or mem_used + target_mem > limit_mem):
                     try:
                         emit(
                             "warning",
-                            f"ARM 免费额度保护：现有 {ocpu_used:g}/{mem_used:g}，"
-                            f"加目标 {target_ocpu:g}/{target_mem:g} 超过上限 "
-                            f"{FREE_ARM_MAX_OCPU}/{FREE_ARM_MAX_MEM_GB}（2026-06 后减半），跳过",
+                            f"ARM 免费额度保护（PAYG={'开' if allow_high else '关'}）：现有 {ocpu_used:g}/{mem_used:g}，"
+                            f"加目标 {target_ocpu:g}/{target_mem:g} 超过上限 {limit_ocpu}/{limit_mem}，跳过",
                             provider=self.type,
                         )
                     except Exception:  # noqa: BLE001
@@ -749,10 +760,11 @@ class OracleProvider(BaseProvider):
         )
 
         cfg = dict(task.config or {})
+        allow_high = self._allow_high_spec(cfg)
         shape_keys = self._candidate_shapes(cfg)
         parsed_list = [self._parse_shape(s) for s in shape_keys]
-        all_free = all(self._is_free_shape(p) for p in parsed_list)
-        any_free = any(self._is_free_shape(p) for p in parsed_list)
+        all_free = all(self._is_free_shape(p, allow_high) for p in parsed_list)
+        any_free = any(self._is_free_shape(p, allow_high) for p in parsed_list)
 
         compute, identity, _, _ = self._clients(credentials, cfg.get("region"))
         compartment = self._compartment(credentials, task)
@@ -835,7 +847,7 @@ class OracleProvider(BaseProvider):
                 )
             ad = next((a for a in ad_order if not ad_statuses.get(a)), ad_order[0])
             # 兜底 launch 只从免费候选里按优先级选，避免混选时误打高规格计费
-            fallback_list = [p for p in parsed_list if self._is_free_shape(p)] or parsed_list
+            fallback_list = [p for p in parsed_list if self._is_free_shape(p, allow_high)] or parsed_list
             chosen = fallback_list[0]
 
         parsed = chosen
@@ -861,7 +873,7 @@ class OracleProvider(BaseProvider):
 
         # 免费额度保护：创建前累计现有实例资源，超过免费上限就不抢，
         # 防止旧机未终止干净时叠加规格导致计费（参考 oracle-watch 实战设计）。
-        if not self._within_free_quota(compute, compartment, chosen, credentials, ad):
+        if not self._within_free_quota(compute, compartment, chosen, credentials, ad, allow_high):
             return AttemptResult(
                 ok=True,
                 in_stock=False,
@@ -1137,14 +1149,17 @@ class OracleProvider(BaseProvider):
         规则（按用户确认的额度模型）：
           - 付费规格实例（非 E2.1.Micro / 非 A1.Flex）→ 产生费用即停对应实例，
             受 stop_paid 开关控制（关闭则只告警不停）。
-          - 免费 ARM（A1.Flex，仅 Home Region）→ 所有 A1 共享 2 OCPU / 12GB 池
-            （2026-06 后减半）；超额计费时按创建时间倒序停最新的 ARM，直到回到额度内。
+          - 免费 ARM（A1.Flex，仅 Home Region）→ 所有 A1 共享一个免费池：
+            PAYG 高规格开关开启按 4 OCPU / 24GB（3000+18000 小时），未开启按 2/12
+            （1500+9000 小时）；超额计费时按创建时间倒序停最新的 ARM，直到回到额度内。
             非 Home Region 的 A1.Flex 属付费规格，按付费规则处理。
           - 免费 AMD（E2.1.Micro）→ 单独算、不占 ARM 池，始终保留不动。
         只停不删，跳过保护名单，覆盖多区域；DRY_RUN 由调用方统一处理。
         """
         compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
         protected = self._protected_ids(credentials, account_id)
+        allow_high = self._allow_high_spec({})
+        arm_limit_ocpu, arm_limit_mem = self._free_arm_limits(allow_high)
         try:
             _, identity, _, _ = self._clients(credentials)
             home = self._resolve_home_region(identity, credentials)
@@ -1205,18 +1220,18 @@ class OracleProvider(BaseProvider):
             else:
                 result["paid_kept"].append({"id": i.id, "name": getattr(i, "display_name", "") or i.id})
 
-        # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到 2/12 为止
+        # 2) ARM 免费池：超额才停，按创建时间倒序停最新，回到当前额度为止
         arms = [(i, c) for i, c, r in instances_with_client if is_free_arm(i, r)]
         ocpu, mem = arm_usage(arms)
         result["arm_ocpu"], result["arm_mem"] = round(ocpu, 2), round(mem, 2)
-        if ocpu > FREE_ARM_MAX_OCPU or mem > FREE_ARM_MAX_MEM_GB:
+        if ocpu > arm_limit_ocpu or mem > arm_limit_mem:
             arms_sorted = sorted(
                 arms,
                 key=lambda x: (getattr(x[0], "time_created", None) or datetime.min.replace(tzinfo=timezone.utc)),
                 reverse=True,
             )
             for i, c in arms_sorted:
-                if ocpu <= FREE_ARM_MAX_OCPU and mem <= FREE_ARM_MAX_MEM_GB:
+                if ocpu <= arm_limit_ocpu and mem <= arm_limit_mem:
                     break
                 sc = getattr(i, "shape_config", None)
                 i_ocpu = float(getattr(sc, "ocpus", 0) or 0)

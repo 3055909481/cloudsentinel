@@ -278,7 +278,7 @@ def _setup_attempt_probe(monkeypatch, shape: str, *, all_unavailable: bool = Tru
     monkeypatch.setattr(op, "probe_capacities", fake_probe)
     monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: "subnet-1")
     monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: "img-1")
-    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None, allow_high=False: True)
     task = SimpleNamespace(id=1, name="t-amd", attempts=0, config={"shape": shape, "region": "ap-tokyo-1"})
     creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
              "region": "ap-tokyo-1", "home_region": "ap-tokyo-1"}
@@ -353,7 +353,7 @@ def test_attempt_forces_home_region_for_free_shapes(temp_db, monkeypatch):
     monkeypatch.setattr(op, "probe_capacities", lambda compute, tenancy, ad, parsed_list: {})
     monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: (seen_regions.append(("subnet", region)), "subnet-1")[1])
     monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: (seen_regions.append(("image", region)), "img-1")[1])
-    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None, allow_high=False: True)
 
     task = SimpleNamespace(id=1, name="amd", attempts=0,
                            config={"shape": "VM.Standard.E2.1.Micro", "region": "ap-tokyo-1"})
@@ -387,8 +387,8 @@ def test_attempt_refuses_free_when_home_region_unknown(monkeypatch):
     assert res.detail.get("reason") == "home_region_unknown"
 
 
-def test_within_free_quota_arm_limit_is_2_12():
-    """2026-06 后 ARM 免费池上限 2 OCPU / 12GB，超限必须拦截。"""
+def test_within_free_quota_arm_limit_depends_on_payg_switch():
+    """Always Free 2/12；PAYG 高规格开关开启后按 4/24 免费池判定。"""
     op = OracleProvider()
     inst = SimpleNamespace(
         shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING",
@@ -401,10 +401,13 @@ def test_within_free_quota_arm_limit_is_2_12():
 
     assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:1:6")) is False
     assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:2:12")) is False
+    # PAYG 开关开启：现有 2/12 + 目标 2/12 = 4/24，落在免费额度内
+    assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:2:12"), allow_high=True) is True
+    assert op._within_free_quota(FakeCompute(), "t1", op._parse_shape("A1:4:24"), allow_high=True) is False
 
 
-def test_fallback_launch_prefers_free_shape_in_mixed_candidates(monkeypatch):
-    """混选高规格与免费规格时，兜底 launch 只能选免费规格。"""
+def test_fallback_launch_respects_payg_allow_high(monkeypatch):
+    """PAYG 高规格开关开启时，4+24 属 4/24 免费池，按候选优先级兜底 launch。"""
     op = OracleProvider()
     launched_shapes = []
 
@@ -424,7 +427,7 @@ def test_fallback_launch_prefers_free_shape_in_mixed_candidates(monkeypatch):
     })
     monkeypatch.setattr(op, "_find_subnet", lambda creds, task, region=None: "subnet-1")
     monkeypatch.setattr(op, "_find_image", lambda creds, task, arch, shape=None, region=None: "img-1")
-    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None: True)
+    monkeypatch.setattr(op, "_within_free_quota", lambda compute, compartment, chosen, credentials=None, ad=None, allow_high=False: True)
 
     task = SimpleNamespace(id=1, name="mixed", attempts=0, config={
         "candidates": "A1:4:24,A1:2:12,VM.Standard.E2.1.Micro",
@@ -432,5 +435,7 @@ def test_fallback_launch_prefers_free_shape_in_mixed_candidates(monkeypatch):
     })
     creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp", "private_key": "pk",
              "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    assert op.validate(task.config)[0] is True  # 任务级开关已开启，4+24 合法
     op.attempt(task, SimpleNamespace(id=1), creds)
-    assert launched_shapes == [("VM.Standard.A1.Flex", 2)]  # A1:2:12，而非 A1:4:24
+    assert launched_shapes == [("VM.Standard.A1.Flex", 4)]  # PAYG 4/24 免费池内按优先级选 4+24
+    assert op.validate({"candidates": "A1:4:24,A1:2:12"})[0] is False  # 未开启时拒绝高规格

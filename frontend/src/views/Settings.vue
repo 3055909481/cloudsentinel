@@ -34,7 +34,7 @@
               <span>全局允许高规格 3+18 / 4+24</span>
             </label>
           </div>
-          <div class="hint">默认关闭：只抢免费额度内的 1+6 / 2+12。开启后高规格会标记为可选，但仍需在每个任务里单独允许。PAYG 上高规格可能计费。</div>
+          <div class="hint">默认关闭：按 Always Free 2 OCPU / 12GB（1500 OCPU 小时 + 9000 GB 小时）保护，只允许 1+6 / 2+12。开启后按 PAYG 免费额度 4 OCPU / 24GB（3000+18000 小时）保护，3+18 / 4+24 视为免费池内；但仍需在每个任务里单独允许，额度用尽后可能计费。</div>
         </div>
 
         <div style="border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px">
