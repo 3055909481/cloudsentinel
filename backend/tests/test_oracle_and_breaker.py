@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from app import bandwidth_policy, breaker, cloudstate
 from app.models import Account, BreakerState, Setting, SshKey, Task
-from app.providers.oracle import OracleProvider
+from app.providers.oracle import OracleProvider, brief_error
 from app.security import encrypt_json
 
 
@@ -439,3 +439,16 @@ def test_fallback_launch_respects_payg_allow_high(monkeypatch):
     op.attempt(task, SimpleNamespace(id=1), creds)
     assert launched_shapes == [("VM.Standard.A1.Flex", 4)]  # PAYG 4/24 免费池内按优先级选 4+24
     assert op.validate({"candidates": "A1:4:24,A1:2:12"})[0] is False  # 未开启时拒绝高规格
+
+
+def test_brief_error_extracts_oci_service_error():
+    raw = ("{'target_service': 'compute', 'status': 500, 'code': 'InternalError', "
+           "'opc-request-id': 'EEFF61F4878145768936A5B13E20FB5B/35EC21A3BDD240EDB4BB306', "
+           "'message': 'Out of host capacity.', 'operation_name': 'launch_instance', "
+           "'timestamp': '2026-12-27T07:18:13.468'}")
+    assert brief_error(raw) == "500 InternalError Out of host capacity."
+    # 原文被截断时用正则兜底
+    assert brief_error(raw[:raw.index("'message'")] + "'message': 'Out of host capacity.'") == (
+        "500 InternalError Out of host capacity."
+    )
+    assert brief_error("普通错误") == "普通错误"

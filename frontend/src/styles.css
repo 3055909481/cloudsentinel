@@ -142,6 +142,7 @@ input, select, textarea { min-width: 0; }
 .field.row-inline > input,
 .field.row-inline > select { flex: 1 1 100px; }
 .timeline-item > span { min-width: 0; }
+.run-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 768px) {
   body { font-size: 13px; -webkit-text-size-adjust: 100%; }

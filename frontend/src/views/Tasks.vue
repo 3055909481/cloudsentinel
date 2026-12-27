@@ -165,7 +165,7 @@
               <span class="time">{{ fmtRun(r.ts) }}</span>
               <span class="badge" :class="runBadge(r)" style="padding:0 6px;height:fit-content">{{ runStatus(r) }}</span>
               <span class="badge muted" style="padding:0 6px;height:fit-content">{{ r.trigger === 'manual' ? '手动' : '自动' }}</span>
-              <span style="flex:1">{{ r.message || '—' }}</span>
+              <span class="run-summary" :title="r.message || ''">{{ brief(r.message) }}</span>
               <span class="muted" style="font-size:11px">{{ r.elapsed_ms }}ms · {{ isRunOpen(r) ? '▾' : '▸' }}</span>
             </div>
             <div v-if="isRunOpen(r)" class="event-detail">
@@ -319,6 +319,17 @@ async function runNow(t) {
 }
 function fmtRun(ts) { return ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—' }
 function runStatus(r) { return RESULT_TEXT[r.status] || r.status || '未知' }
+function brief(msg) {
+  const s = String(msg || '').trim()
+  if (!s) return '—'
+  if (s.startsWith('{')) {
+    const m = s.match(/['"]message['"]\s*:\s*['"]([^'"]+)['"]/)
+    const st = s.match(/['"]status['"]\s*:\s*(\d+)/)
+    const cd = s.match(/['"]code['"]\s*:\s*['"]([^'"]+)['"]/)
+    if (m) return [st && st[1], cd && cd[1], m[1]].filter(Boolean).join(' ') + ' …'
+  }
+  return s.length > 160 ? s.slice(0, 160) + '…' : s
+}
 function runBadge(r) {
   if (r.status === 'won' || r.status === 'in_stock' || r.status === 'no_stock') return 'success'
   if (r.status === 'error' || r.status === 'exception' || r.status === 'fatal') return 'danger'

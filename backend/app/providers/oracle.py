@@ -57,6 +57,32 @@ def classify_error(msg: str) -> str:
     return "unknown"
 
 
+def brief_error(raw: str) -> str:
+    """把 OCI ServiceError 的字典 repr 压成一行摘要；完整原文存 detail.raw_error。"""
+    import ast
+
+    s = str(raw or "").strip()
+    if s.startswith("{"):
+        try:
+            d = ast.literal_eval(s)
+            if isinstance(d, dict):
+                parts = [str(d[k]) for k in ("status", "code") if d.get(k)]
+                if d.get("message"):
+                    parts.append(str(d["message"]))
+                if parts:
+                    return " ".join(parts)[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        # 原文被截断时无法 literal_eval，正则兜底提取关键字段
+        m = re.search(r"['\"]message['\"]\s*:\s*['\"]([^'\"]+)['\"]", s)
+        st = re.search(r"['\"]status['\"]\s*:\s*(\d+)", s)
+        cd = re.search(r"['\"]code['\"]\s*:\s*['\"]([^'\"]+)['\"]", s)
+        if m:
+            parts = [x for x in (st.group(1) if st else "", cd.group(1) if cd else "", m.group(1)) if x]
+            return " ".join(parts)[:300]
+    return s[:300]
+
+
 class OracleProvider(BaseProvider):
     type = "oracle"
     label = "Oracle Cloud · 免费机 / PAYG"
@@ -962,14 +988,15 @@ class OracleProvider(BaseProvider):
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            msg = str(exc)
-            kind = classify_error(msg)
+            raw = str(exc)
+            msg = brief_error(raw)
+            kind = classify_error(raw + " " + msg)
             cooldown = self.RATE_LIMIT_COOLDOWN if kind == "rate_limit" else 0
             return AttemptResult(
                 ok=kind in ("capacity", "unknown"),
                 in_stock=False,
-                message=msg[:300],
-                detail={"ad": ad, "kind": kind, "ad_statuses": ad_statuses},
+                message=msg,
+                detail={"ad": ad, "kind": kind, "ad_statuses": ad_statuses, "raw_error": raw[:1200]},
                 kind=kind,
                 cooldown_sec=cooldown,
             )
