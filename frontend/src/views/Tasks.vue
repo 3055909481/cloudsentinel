@@ -227,6 +227,7 @@ function load() {
 function providerLabel(type) { return providers.value.find(p => p.type === type)?.label || type }
 function specLabel(t) {
   const c = t.config || {}
+  if (c.mode === 'expand') return `扩容现有机器 → ${c.target_ocpu || '免费上限'}C`
   if (t.provider === 'oracle') return c.shape || '—'
   return c.plan || c.url || '—'
 }

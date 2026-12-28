@@ -121,6 +121,12 @@ class OracleProvider(BaseProvider):
 
     def config_fields(self) -> list[dict[str, Any]]:
         return [
+            {"key": "mode", "label": "执行模式", "type": "select", "default": "launch",
+             "options": [
+                 {"value": "launch", "label": "抢新机（默认）"},
+                 {"value": "expand", "label": "扩容现有机器（不新建）"},
+             ]},
+            {"key": "target_ocpu", "label": "扩容目标 OCPU（扩容模式，留空用免费上限）", "type": "number", "default": 2},
             {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
              "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
             {"key": "shape", "label": "单规格（候选为空时生效）", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
@@ -194,6 +200,8 @@ class OracleProvider(BaseProvider):
         return (4, 24) if allow_high else (2, 12)
 
     def validate(self, config: dict[str, Any]) -> tuple[bool, str]:
+        if (config or {}).get("mode") == "expand":
+            return True, ""
         shapes = self._candidate_shapes(config)
         if not shapes:
             return False, "请选择规格或填写候选规格"
@@ -795,6 +803,8 @@ class OracleProvider(BaseProvider):
         ok, err = self.validate(task.config)
         if not ok:
             return AttemptResult(ok=False, message=err)
+        if (task.config or {}).get("mode") == "expand":
+            return self._attempt_expand(task, account, credentials, dict(task.config or {}))
 
         import oci
         from oci.core.models import (
@@ -1019,6 +1029,159 @@ class OracleProvider(BaseProvider):
                 kind=kind,
                 cooldown_sec=cooldown,
             )
+
+    def resize_instance(
+        self,
+        credentials: dict[str, Any],
+        instance_id: str,
+        region: str | None,
+        target_ocpu: float,
+        target_mem: float,
+        allow_high: bool | None = None,
+        avoid_downtime: bool = False,
+    ) -> dict[str, Any]:
+        """扩容现有 A1.Flex 实例（update_instance shape_config），带免费额度兜底。
+
+        免费扩容仅限 Home Region，避免跨区产生费用；目标规格与账号下其他 A1
+        实例合计不能超过当前免费额度（PAYG 开 4/24，关 2/12）。
+        """
+        from oci.core.models import UpdateInstanceDetails, UpdateInstanceShapeConfigDetails
+
+        effective_region = region or credentials.get("region")
+        manual_home = (credentials.get("home_region") or "").strip()
+        if manual_home and effective_region and effective_region != manual_home:
+            return {"ok": False, "error": f"免费扩容仅支持账号主区域 {manual_home}，当前区域 {effective_region} 的实例可能产生费用"}
+        try:
+            compute, identity, _, _ = self._clients(credentials, effective_region)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"创建 OCI 客户端失败：{friendly_error(str(exc))}"}
+        home = self._resolve_home_region(identity, credentials)
+        if not home:
+            return {"ok": False, "error": "无法确定账号主区域，请先在账号凭证填写 home_region"}
+        if effective_region and effective_region != home:
+            return {"ok": False, "error": f"免费扩容仅支持账号主区域 {home}，当前区域 {effective_region} 的实例可能产生费用"}
+
+        try:
+            target_ocpu = float(target_ocpu)
+            target_mem = float(target_mem)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "目标 OCPU/内存必须为数字"}
+        allow_high = self._allow_high_spec({}) if allow_high is None else allow_high
+        limit_ocpu, limit_mem = self._free_arm_limits(allow_high)
+        if target_ocpu <= 0 or abs(target_mem - target_ocpu * 6) > 0.01:
+            return {"ok": False, "error": "A1.Flex 内存需为 OCPU × 6（如 2/12、4/24）"}
+        if target_ocpu > limit_ocpu or target_mem > limit_mem:
+            return {"ok": False, "error": f"目标 {target_ocpu:g}/{target_mem:g} 超出当前免费额度 {limit_ocpu}/{limit_mem}（PAYG 开关={'开' if allow_high else '关'}）"}
+
+        try:
+            inst = compute.get_instance(instance_id=instance_id).data
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": friendly_error(str(exc), effective_region or "")}
+        if getattr(inst, "shape", "") != "VM.Standard.A1.Flex":
+            return {"ok": False, "error": "仅 A1.Flex（ARM）实例支持调整 OCPU/内存，AMD E2.1.Micro 为固定规格"}
+        if getattr(inst, "lifecycle_state", "") not in ("RUNNING", "STOPPED"):
+            return {"ok": False, "error": f"实例当前状态 {getattr(inst, 'lifecycle_state', '')} 不支持扩容"}
+        cur_sc = getattr(inst, "shape_config", None)
+        cur_ocpu = float(getattr(cur_sc, "ocpus", 0) or 0)
+        cur_mem = float(getattr(cur_sc, "memory_in_gbs", 0) or 0)
+        if target_ocpu <= cur_ocpu and target_mem <= cur_mem:
+            return {"ok": False, "error": f"目标规格不高于当前 {cur_ocpu:g}/{cur_mem:g}，无需扩容"}
+
+        # 统计主区域其他 A1.Flex 已占免费额度，防止扩容后叠加计费
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        used_ocpu = used_mem = 0.0
+        try:
+            c, _, _, _ = self._clients(credentials, home)
+            for i in c.list_instances(compartment_id=compartment).data:
+                if (getattr(i, "shape", "") != "VM.Standard.A1.Flex"
+                        or getattr(i, "id", "") == instance_id
+                        or getattr(i, "lifecycle_state", "") in ("TERMINATED", "TERMINATING")):
+                    continue
+                sc = getattr(i, "shape_config", None)
+                used_ocpu += float(getattr(sc, "ocpus", 0) or 0)
+                used_mem += float(getattr(sc, "memory_in_gbs", 0) or 0)
+        except Exception:  # noqa: BLE001 统计失败仍受目标上限保护
+            pass
+        if used_ocpu + target_ocpu > limit_ocpu or used_mem + target_mem > limit_mem:
+            return {"ok": False, "error": f"其他 A1 实例已占用 {used_ocpu:g}/{used_mem:g}，扩容后超过免费额度 {limit_ocpu}/{limit_mem}"}
+
+        details = UpdateInstanceDetails(
+            shape_config=UpdateInstanceShapeConfigDetails(ocpus=target_ocpu, memory_in_gbs=target_mem),
+            update_operation_constraint="AVOID_DOWNTIME" if avoid_downtime else "ALLOW_DOWNTIME",
+        )
+        try:
+            compute.update_instance(instance_id=instance_id, update_instance_details=details)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": friendly_error(str(exc), effective_region or "")}
+        name = getattr(inst, "display_name", "") or instance_id
+        emit("success", f"实例扩容成功 {name}：{cur_ocpu:g}/{cur_mem:g} → {target_ocpu:g}/{target_mem:g}", provider=self.type)
+        return {
+            "ok": True, "instance_id": instance_id, "region": home,
+            "ocpu": target_ocpu, "memory_gb": target_mem,
+            "reboot_maybe": not avoid_downtime,
+            "message": f"{name} 已扩容至 {target_ocpu:g}C/{target_mem:g}G",
+        }
+
+    def _attempt_expand(self, task: Task, account: Account, credentials: dict[str, Any], cfg: dict[str, Any]) -> AttemptResult:
+        """扩容模式：不新建实例，把现有 A1.Flex 扩到免费额度上限（或任务指定目标）。"""
+        allow_high = self._allow_high_spec(cfg)
+        limit_ocpu, limit_mem = self._free_arm_limits(allow_high)
+        try:
+            target_ocpu = float(cfg.get("target_ocpu") or limit_ocpu)
+            target_mem = float(cfg.get("target_mem_gb") or target_ocpu * 6)
+        except (TypeError, ValueError):
+            return AttemptResult(ok=False, message="扩容目标 OCPU/内存无效", kind="fatal")
+        if not (1 <= target_ocpu <= 4):
+            return AttemptResult(ok=False, message="扩容目标 OCPU 需在 1~4 之间", kind="fatal")
+        try:
+            _, identity, _, _ = self._clients(credentials, cfg.get("region"))
+            home = self._resolve_home_region(identity, credentials)
+        except Exception as exc:  # noqa: BLE001
+            return AttemptResult(ok=False, message=f"创建 OCI 客户端失败：{friendly_error(str(exc))}", kind="fatal")
+        if not home:
+            return AttemptResult(ok=True, in_stock=False, message="无法确定账号主区域，为防计费跳过扩容", kind="capacity")
+        compute, _, _, _ = self._clients(credentials, home)
+        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        try:
+            insts = compute.list_instances(compartment_id=compartment).data
+        except Exception as exc:  # noqa: BLE001
+            return AttemptResult(ok=True, in_stock=False, message=friendly_error(str(exc), home), kind=classify_error(str(exc)))
+        candidates = []
+        for i in insts:
+            if (getattr(i, "shape", "") != "VM.Standard.A1.Flex"
+                    or getattr(i, "lifecycle_state", "") not in ("RUNNING", "STOPPED")):
+                continue
+            sc = getattr(i, "shape_config", None)
+            ocpu = float(getattr(sc, "ocpus", 0) or 0)
+            if ocpu < target_ocpu:
+                candidates.append((ocpu, i))
+        if not candidates:
+            return AttemptResult(
+                ok=True, in_stock=False,
+                message=f"现有 A1 实例均已达到 {target_ocpu:g}C/{target_mem:g}G，无需扩容",
+                detail={"mode": "expand", "target_ocpu": target_ocpu, "target_mem": target_mem},
+                kind="capacity",
+            )
+        candidates.sort(key=lambda x: x[0])
+        inst = candidates[0][1]
+        res = self.resize_instance(credentials, inst.id, home, target_ocpu, target_mem, allow_high=allow_high)
+        if not res["ok"]:
+            return AttemptResult(
+                ok=True, in_stock=False, message=res["error"],
+                detail={"mode": "expand", "instance_id": inst.id},
+                kind="capacity",
+            )
+        return AttemptResult(
+            ok=True, won=True, in_stock=True,
+            message=res["message"],
+            detail={"mode": "expand", "instance_id": inst.id, "ocpu": target_ocpu, "memory_gb": target_mem,
+                    "reboot_maybe": res["reboot_maybe"]},
+            acquisition={
+                "shape": "VM.Standard.A1.Flex", "region": home, "identifier": inst.id,
+                "detail": {"display_name": getattr(inst, "display_name", "") or inst.id,
+                           "action": "resize", "ocpu": target_ocpu, "memory": target_mem},
+            },
+        )
 
     # ---------- 预算 / 熔断 ----------
     def check_budget(self, credentials: dict[str, Any], compartment: str, limit: float) -> tuple[float, bool]:

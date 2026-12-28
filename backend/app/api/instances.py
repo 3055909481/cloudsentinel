@@ -92,6 +92,41 @@ def bandwidth_restore():
     return bandwidth_policy.restore_network_if_new_month(force=True)
 
 
+@router.post("/resize")
+def resize_instance(payload: dict, db: Session = Depends(get_db)):
+    """扩容现有 Oracle A1.Flex 实例（不新建），带免费额度与主区域兜底。"""
+    from fastapi import HTTPException
+    from ..models import Account
+    from ..providers.oracle import OracleProvider
+    from ..security import decrypt_json
+
+    try:
+        account_id = int(payload.get("account_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "account_id 必须是整数")
+    instance_id = str(payload.get("instance_id") or "").strip()
+    if not instance_id:
+        raise HTTPException(400, "缺少 instance_id")
+    account = db.query(Account).filter(Account.id == account_id).first()
+    if not account or account.provider != "oracle":
+        raise HTTPException(404, "Oracle 账号不存在")
+    res = OracleProvider().resize_instance(
+        decrypt_json(account.credentials),
+        instance_id,
+        payload.get("region"),
+        payload.get("ocpus"),
+        payload.get("memory_in_gbs"),
+        avoid_downtime=bool(payload.get("avoid_downtime")),
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "扩容失败")
+    try:
+        cloudstate.refresh_cache()
+    except Exception:  # noqa: BLE001 缓存刷新失败不影响扩容结果
+        pass
+    return res
+
+
 @router.get("/bindings")
 def list_bindings(db: Session = Depends(get_db)):
     rows = db.query(SshKeyBinding).all()

@@ -463,3 +463,80 @@ def test_friendly_error_describes_in_plain_chinese():
     assert friendly_error("{'status': 429, 'message': 'Too many requests'}") == "OCI 接口限流，进入冷却等待"
     assert friendly_error("{'status': 400, 'code': 'LimitExceeded', 'message': 'Service limit exceeded'}") == "租户配额超限，请检查免费额度"
     assert friendly_error("普通中文提示") == "普通中文提示"
+
+
+def test_resize_instance_enforces_free_quota_and_home_region(temp_db, monkeypatch):
+    op = OracleProvider()
+    updated = []
+
+    def make_inst(iid, ocpu):
+        return SimpleNamespace(
+            id=iid, shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING",
+            display_name=iid, shape_config=SimpleNamespace(ocpus=ocpu, memory_in_gbs=ocpu * 6),
+        )
+
+    class FakeCompute:
+        def __init__(self, insts):
+            self.insts = insts
+
+        def get_instance(self, instance_id):
+            return SimpleNamespace(data=next(i for i in self.insts if i.id == instance_id))
+
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=self.insts)
+
+        def update_instance(self, instance_id, update_instance_details):
+            updated.append((instance_id, update_instance_details.shape_config.ocpus,
+                            update_instance_details.shape_config.memory_in_gbs,
+                            update_instance_details.update_operation_constraint))
+
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp",
+             "private_key": "pk", "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    insts = [make_inst("i1", 1), make_inst("i2", 2)]
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(insts), None, None, None))
+
+    # 跨区扩容直接拒绝
+    assert op.resize_instance(creds, "i1", "ap-tokyo-1", 2, 12)["ok"] is False
+    # 目标超出 Always Free 2/12
+    assert op.resize_instance(creds, "i1", "us-ashburn-1", 4, 24)["ok"] is False
+    # PAYG 4/24：其他 A1 已占 2/12，再加目标 4/24 超限
+    assert op.resize_instance(creds, "i1", "us-ashburn-1", 4, 24, allow_high=True)["ok"] is False
+    assert updated == []
+
+    # 单独一台 1/6 扩到 2/12，允许
+    insts = [make_inst("i1", 1)]
+    res = op.resize_instance(creds, "i1", "us-ashburn-1", 2, 12, avoid_downtime=True)
+    assert res["ok"] is True
+    assert updated == [("i1", 2.0, 12.0, "AVOID_DOWNTIME")]
+
+
+def test_attempt_expand_mode_resizes_existing_instance(temp_db, monkeypatch):
+    op = OracleProvider()
+    inst = SimpleNamespace(
+        id="i1", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", display_name="arm-1",
+        shape_config=SimpleNamespace(ocpus=1, memory_in_gbs=6),
+    )
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[inst])
+
+        def launch_instance(self, launch_instance_details):
+            raise AssertionError("扩容模式不应新建实例")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    called = {}
+
+    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False):
+        called.update(instance_id=instance_id, ocpu=ocpu, mem=mem, region=region)
+        return {"ok": True, "instance_id": instance_id, "ocpu": ocpu, "memory_gb": mem,
+                "reboot_maybe": True, "message": "arm-1 已扩容至 2C/12G"}
+
+    monkeypatch.setattr(op, "resize_instance", fake_resize)
+    task = SimpleNamespace(id=1, name="expand-arm", attempts=0, config={"mode": "expand", "target_ocpu": 2})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp",
+             "private_key": "pk", "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert res.won is True
+    assert res.detail["mode"] == "expand"
+    assert called == {"instance_id": "i1", "ocpu": 2.0, "mem": 12.0, "region": "us-ashburn-1"}

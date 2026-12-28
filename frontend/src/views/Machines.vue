@@ -123,6 +123,7 @@
                   <button v-if="k.has_private" @click="downloadPriv(k.id)" :title="'下载私钥：' + k.name">私钥</button>
                   <button @click="downloadPub(k.id)" :title="'下载公钥：' + k.name">公钥</button>
                 </template>
+                <button v-if="m.shape === 'VM.Standard.A1.Flex'" @click="openResize(m)" title="在当前机器基础上扩容 OCPU/内存">扩容</button>
                 <button v-if="m.public_ip" @click="openBind(m)" title="手动绑定密钥">绑定</button>
                 <span v-if="!m.ssh_keys || !m.ssh_keys.length" class="muted" style="font-size: 11px">无密钥</span>
               </div>
@@ -159,6 +160,32 @@
         </tbody>
       </table>
       <div v-else class="empty">暂无密钥。抢到机器时若未配公钥会自动生成，也可手动导入。</div>
+    </div>
+
+    <!-- 扩容弹窗 -->
+    <div v-if="resizeTarget" class="modal-mask" @click.self="resizeTarget = null">
+      <div class="modal">
+        <h3>扩容现有机器</h3>
+        <div class="hint" style="margin-bottom: 12px">
+          {{ resizeTarget.display_name || resizeTarget.id.slice(-12) }} · 当前 {{ resizeTarget.ocpu || '?' }}C / {{ resizeTarget.memory_gb || '?' }}G<br>
+          仅在主区域按免费额度扩容；调整运行中实例可能需要重启，公网 IP 与数据保持不变。
+        </div>
+        <div class="field">
+          <label>目标规格（OCPU / 内存）</label>
+          <select v-model.number="resizeForm.ocpu">
+            <option v-for="n in resizeMaxOcpu" :key="n" :value="n" :disabled="n <= (resizeTarget.ocpu || 0)">
+              {{ n }} OCPU / {{ n * 6 }} GB{{ n > 2 ? '（需 PAYG 高规格开关）' : '' }}
+            </option>
+          </select>
+        </div>
+        <div class="field row-inline">
+          <label class="switch" style="margin:0"><input type="checkbox" v-model="resizeForm.avoid_downtime" /><span>尽量避免重启（若需重启则失败，不改动实例）</span></label>
+        </div>
+        <div class="modal-actions">
+          <button @click="resizeTarget = null">取消</button>
+          <button class="primary" :disabled="savingResize" @click="saveResize">{{ savingResize ? '扩容中…' : '开始扩容' }}</button>
+        </div>
+      </div>
     </div>
 
     <!-- 导入密钥弹窗 -->
@@ -287,6 +314,40 @@ async function toggleBind(m, k, checked) {
   } catch (e) { emit('toast', e.message) }
 }
 function openBind(m) { bindTarget.value = m }
+
+// 扩容现有 A1.Flex 实例
+const resizeTarget = ref(null)
+const resizeForm = ref({ ocpu: 2, avoid_downtime: false })
+const resizeMaxOcpu = ref(2)
+const savingResize = ref(false)
+async function openResize(m) {
+  resizeTarget.value = m
+  resizeForm.value = { ocpu: Math.min(4, Math.ceil(Number(m.ocpu || 1) + 1)), avoid_downtime: false }
+  try {
+    const r = await api.getSetting('arm_allow_high_spec')
+    const v = r?.value ?? r
+    resizeMaxOcpu.value = (v === true || v === 'true' || v === 1) ? 4 : 2
+  } catch (_) { resizeMaxOcpu.value = 2 }
+}
+async function saveResize() {
+  if (!resizeTarget.value) return
+  savingResize.value = true
+  try {
+    const ocpu = Number(resizeForm.value.ocpu)
+    const r = await api.resizeInstance({
+      account_id: resizeTarget.value.account_id,
+      instance_id: resizeTarget.value.id,
+      region: resizeTarget.value.region,
+      ocpus: ocpu,
+      memory_in_gbs: ocpu * 6,
+      avoid_downtime: !!resizeForm.value.avoid_downtime,
+    })
+    emit('toast', r.message || '扩容成功')
+    resizeTarget.value = null
+    await refreshAll()
+  } catch (e) { emit('toast', '扩容失败：' + e.message) }
+  finally { savingResize.value = false }
+}
 function specLabel(m) {
   if (m.shape === 'VM.Standard.A1.Flex') return `ARM ${m.ocpu || '?'}C/${m.memory_gb || '?'}G`
   if (m.shape === 'VM.Standard.E2.1.Micro') return 'AMD E2.1.Micro'
