@@ -126,6 +126,8 @@ class OracleProvider(BaseProvider):
                  {"value": "launch", "label": "抢新机（默认）"},
                  {"value": "expand", "label": "扩容现有机器（不新建）"},
              ]},
+            {"key": "target_instance_id", "label": "指定扩容实例（下拉选择）", "type": "select", "default": "",
+             "options": [{"value": "", "label": "自动选择（规格最小）"}]},
             {"key": "target_ocpu", "label": "扩容目标 OCPU（扩容模式，留空用免费上限）", "type": "number", "default": 2},
             {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
              "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
@@ -1146,24 +1148,53 @@ class OracleProvider(BaseProvider):
             insts = compute.list_instances(compartment_id=compartment).data
         except Exception as exc:  # noqa: BLE001
             return AttemptResult(ok=True, in_stock=False, message=friendly_error(str(exc), home), kind=classify_error(str(exc)))
-        candidates = []
-        for i in insts:
-            if (getattr(i, "shape", "") != "VM.Standard.A1.Flex"
-                    or getattr(i, "lifecycle_state", "") not in ("RUNNING", "STOPPED")):
-                continue
-            sc = getattr(i, "shape_config", None)
-            ocpu = float(getattr(sc, "ocpus", 0) or 0)
-            if ocpu < target_ocpu:
-                candidates.append((ocpu, i))
-        if not candidates:
-            return AttemptResult(
-                ok=True, in_stock=False,
-                message=f"现有 A1 实例均已达到 {target_ocpu:g}C/{target_mem:g}G，无需扩容",
-                detail={"mode": "expand", "target_ocpu": target_ocpu, "target_mem": target_mem},
-                kind="capacity",
-            )
-        candidates.sort(key=lambda x: x[0])
-        inst = candidates[0][1]
+        chosen_id = str(cfg.get("target_instance_id") or "").strip()
+        if chosen_id:
+            target = next((i for i in insts if getattr(i, "id", "") == chosen_id), None)
+            if target is None:
+                return AttemptResult(
+                    ok=True, in_stock=False,
+                    message=f"指定实例 {chosen_id[:16]} 不在账号主区域或不存在，请重新选择",
+                    detail={"mode": "expand", "target_instance_id": chosen_id},
+                    kind="capacity",
+                )
+            if (getattr(target, "shape", "") != "VM.Standard.A1.Flex"
+                    or getattr(target, "lifecycle_state", "") not in ("RUNNING", "STOPPED")):
+                return AttemptResult(
+                    ok=True, in_stock=False,
+                    message="指定实例不是可扩容的 A1.Flex 或状态不允许",
+                    detail={"mode": "expand", "target_instance_id": chosen_id},
+                    kind="capacity",
+                )
+            sc = getattr(target, "shape_config", None)
+            cur_ocpu = float(getattr(sc, "ocpus", 0) or 0)
+            if cur_ocpu >= target_ocpu:
+                return AttemptResult(
+                    ok=True, in_stock=False,
+                    message=f"指定实例已达到 {cur_ocpu:g}C，无需扩容",
+                    detail={"mode": "expand", "target_instance_id": chosen_id},
+                    kind="capacity",
+                )
+            inst = target
+        else:
+            candidates = []
+            for i in insts:
+                if (getattr(i, "shape", "") != "VM.Standard.A1.Flex"
+                        or getattr(i, "lifecycle_state", "") not in ("RUNNING", "STOPPED")):
+                    continue
+                sc = getattr(i, "shape_config", None)
+                ocpu = float(getattr(sc, "ocpus", 0) or 0)
+                if ocpu < target_ocpu:
+                    candidates.append((ocpu, i))
+            if not candidates:
+                return AttemptResult(
+                    ok=True, in_stock=False,
+                    message=f"现有 A1 实例均已达到 {target_ocpu:g}C/{target_mem:g}G，无需扩容",
+                    detail={"mode": "expand", "target_ocpu": target_ocpu, "target_mem": target_mem},
+                    kind="capacity",
+                )
+            candidates.sort(key=lambda x: x[0])
+            inst = candidates[0][1]
         res = self.resize_instance(credentials, inst.id, home, target_ocpu, target_mem, allow_high=allow_high)
         if not res["ok"]:
             return AttemptResult(

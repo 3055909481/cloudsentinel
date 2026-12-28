@@ -86,6 +86,7 @@ export const api = {
   bandwidthRestore: () => request('/api/instances/bandwidth-restore', { method: 'POST' }),
   setCacheInterval: (seconds) => request('/api/instances/cache-interval', { method: 'PUT', body: JSON.stringify({ seconds }) }),
   resizeInstance: (b) => request('/api/instances/resize', { method: 'POST', body: JSON.stringify(b) }),
+  expandableInstances: () => request('/api/instances/expandable'),
   sshKeys: () => request('/api/sshkeys'),
   uploadSshKey: (b) => request('/api/sshkeys', { method: 'POST', body: JSON.stringify(b) }),
   deleteSshKey: (id) => request(`/api/sshkeys/${id}`, { method: 'DELETE' }),

@@ -80,7 +80,7 @@
 
         <div class="card" style="background: var(--panel-2); padding: 14px; margin-bottom: 14px">
           <h3 class="section-title" style="margin-bottom: 12px">平台配置</h3>
-          <div v-for="f in currentFields" :key="f.key" class="field">
+          <div v-for="f in visibleFields" :key="f.key" class="field">
             <template v-if="f.type === 'select'">
               <label>{{ f.label }}</label>
               <select v-model="form.config[f.key]">
@@ -213,8 +213,27 @@ const runsTask = ref(null)
 const runs = ref([])
 const openRunsSet = ref(new Set())
 
+const expandableInstances = ref([])
 const currentProvider = computed(() => providers.value.find(p => p.type === form.value.provider))
-const currentFields = computed(() => currentProvider.value?.config_fields || [])
+const currentFields = computed(() => (currentProvider.value?.config_fields || []).map(f => {
+  if (f.key !== 'target_instance_id') return f
+  return {
+    ...f,
+    options: [
+      { value: '', label: '自动选择（规格最小）' },
+      ...expandableInstances.value.map(m => ({
+        value: m.id,
+        label: `${m.name} · ${m.ocpu || '?'}C/${m.memory_gb || '?'}G · ${m.account}${m.public_ip ? ' · ' + m.public_ip : ''}`,
+      })),
+    ],
+  }
+}))
+const EXPAND_KEYS = ['target_instance_id', 'target_ocpu']
+const visibleFields = computed(() => currentFields.value.filter(f => {
+  if (f.key === 'mode') return true
+  const isExpandField = EXPAND_KEYS.includes(f.key)
+  return form.value.config?.mode === 'expand' ? isExpandField : !isExpandField
+}))
 function normalizeOptions(f) {
   return (f.options || []).map(o => typeof o === 'string' ? { value: o, label: o } : o)
 }
@@ -223,11 +242,15 @@ function load() {
   api.tasks().then(r => tasks.value = r).catch(e => emit('toast', e.message))
   api.accounts().then(r => accounts.value = r).catch(() => {})
   api.providers().then(r => providers.value = r).catch(() => {})
+  api.expandableInstances().then(r => expandableInstances.value = r || []).catch(() => {})
 }
 function providerLabel(type) { return providers.value.find(p => p.type === type)?.label || type }
 function specLabel(t) {
   const c = t.config || {}
-  if (c.mode === 'expand') return `扩容现有机器 → ${c.target_ocpu || '免费上限'}C`
+  if (c.mode === 'expand') {
+    const target = expandableInstances.value.find(m => m.id === c.target_instance_id)
+    return `扩容 ${target ? target.name : '现有机器'} → ${c.target_ocpu || '免费上限'}C`
+  }
   if (t.provider === 'oracle') return c.shape || '—'
   return c.plan || c.url || '—'
 }

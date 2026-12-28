@@ -540,3 +540,52 @@ def test_attempt_expand_mode_resizes_existing_instance(temp_db, monkeypatch):
     assert res.won is True
     assert res.detail["mode"] == "expand"
     assert called == {"instance_id": "i1", "ocpu": 2.0, "mem": 12.0, "region": "us-ashburn-1"}
+
+
+def test_attempt_expand_uses_selected_instance(temp_db, monkeypatch):
+    op = OracleProvider()
+    insts = [
+        SimpleNamespace(id="i-small", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", display_name="small",
+                        shape_config=SimpleNamespace(ocpus=1, memory_in_gbs=6)),
+        SimpleNamespace(id="i-big", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", display_name="big",
+                        shape_config=SimpleNamespace(ocpus=2, memory_in_gbs=12)),
+    ]
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=insts)
+
+        def launch_instance(self, d):
+            raise AssertionError("扩容模式不应新建实例")
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    called = {}
+
+    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False):
+        called["id"] = instance_id
+        return {"ok": True, "instance_id": instance_id, "ocpu": ocpu, "memory_gb": mem,
+                "reboot_maybe": True, "message": "ok"}
+
+    monkeypatch.setattr(op, "resize_instance", fake_resize)
+    task = SimpleNamespace(id=1, name="expand-sel", attempts=0,
+                           config={"mode": "expand", "target_instance_id": "i-big", "target_ocpu": 4})
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp",
+             "private_key": "pk", "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    res = op.attempt(task, SimpleNamespace(id=1), creds)
+    assert res.won is True
+    assert called["id"] == "i-big"
+
+
+def test_expandable_instances_api(client, auth_headers, monkeypatch):
+    from app import cloudstate
+
+    rows = [
+        {"id": "i1", "shape": "VM.Standard.A1.Flex", "lifecycle_state": "RUNNING", "display_name": "arm-1",
+         "account": "a1", "account_id": 1, "region": "us-ashburn-1", "ocpu": 1, "memory_gb": 6, "public_ip": "1.2.3.4"},
+        {"id": "i2", "shape": "VM.Standard.E2.1.Micro", "lifecycle_state": "RUNNING", "display_name": "amd-1",
+         "account": "a1", "account_id": 1, "region": "us-ashburn-1", "ocpu": None, "memory_gb": None},
+    ]
+    monkeypatch.setattr(cloudstate, "get_cached_instances", lambda db: {"instances": rows})
+    r = client.get("/api/instances/expandable", headers=auth_headers)
+    assert r.status_code == 200
+    assert [x["id"] for x in r.json()] == ["i1"]

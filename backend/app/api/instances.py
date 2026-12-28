@@ -92,6 +92,27 @@ def bandwidth_restore():
     return bandwidth_policy.restore_network_if_new_month(force=True)
 
 
+@router.get("/expandable")
+def expandable_instances(db: Session = Depends(get_db)):
+    """可扩容的 A1.Flex 实例列表（读缓存，供扩容任务下拉框选择）。"""
+    rows = (cloudstate.get_cached_instances(db) or {}).get("instances") or []
+    out = []
+    for r in rows:
+        if r.get("shape") != "VM.Standard.A1.Flex" or r.get("lifecycle_state") not in ("RUNNING", "STOPPED"):
+            continue
+        out.append({
+            "id": r.get("id"),
+            "name": r.get("display_name") or (r.get("id") or "")[-12:],
+            "account_id": r.get("account_id"),
+            "account": r.get("account") or "",
+            "region": r.get("region") or "",
+            "ocpu": r.get("ocpu"),
+            "memory_gb": r.get("memory_gb"),
+            "public_ip": r.get("public_ip") or "",
+        })
+    return out
+
+
 @router.post("/resize")
 def resize_instance(payload: dict, db: Session = Depends(get_db)):
     """扩容现有 Oracle A1.Flex 实例（不新建），带免费额度与主区域兜底。"""
