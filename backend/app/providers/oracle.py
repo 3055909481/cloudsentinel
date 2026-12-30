@@ -228,7 +228,9 @@ class OracleProvider(BaseProvider):
             retry_base_sleep_time_seconds=2,
             retry_max_wait_between_calls_seconds=60,
             service_error_check=True,
-            service_error_retry_on_any_5xx=True,
+            # 只重试 429；500 InternalError（如 Out of host capacity）是业务结果，
+            # 重试 5 次只会把单次尝试拖到十几秒并浪费 API 调用。
+            service_error_retry_on_any_5xx=False,
             service_error_retry_config={429: []},
             backoff_type=oci.retry.BACKOFF_FULL_JITTER_EQUAL_ON_THROTTLE_VALUE,
         ).get_retry_strategy()
@@ -1041,6 +1043,7 @@ class OracleProvider(BaseProvider):
         target_mem: float,
         allow_high: bool | None = None,
         avoid_downtime: bool = False,
+        compartment: str | None = None,
     ) -> dict[str, Any]:
         """扩容现有 A1.Flex 实例（update_instance shape_config），带免费额度兜底。
 
@@ -1062,6 +1065,9 @@ class OracleProvider(BaseProvider):
             return {"ok": False, "error": "无法确定账号主区域，请先在账号凭证填写 home_region"}
         if effective_region and effective_region != home:
             return {"ok": False, "error": f"免费扩容仅支持账号主区域 {home}，当前区域 {effective_region} 的实例可能产生费用"}
+        if effective_region != home:
+            effective_region = home
+            compute, _, _, _ = self._clients(credentials, home)
 
         try:
             target_ocpu = float(target_ocpu)
@@ -1090,7 +1096,7 @@ class OracleProvider(BaseProvider):
             return {"ok": False, "error": f"目标规格不高于当前 {cur_ocpu:g}/{cur_mem:g}，无需扩容"}
 
         # 统计主区域其他 A1.Flex 已占免费额度，防止扩容后叠加计费
-        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        compartment = compartment or credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
         used_ocpu = used_mem = 0.0
         try:
             c, _, _, _ = self._clients(credentials, home)
@@ -1108,14 +1114,18 @@ class OracleProvider(BaseProvider):
             return {"ok": False, "error": f"其他 A1 实例已占用 {used_ocpu:g}/{used_mem:g}，扩容后超过免费额度 {limit_ocpu}/{limit_mem}"}
 
         details = UpdateInstanceDetails(
+            shape="VM.Standard.A1.Flex",
             shape_config=UpdateInstanceShapeConfigDetails(ocpus=target_ocpu, memory_in_gbs=target_mem),
             update_operation_constraint="AVOID_DOWNTIME" if avoid_downtime else "ALLOW_DOWNTIME",
         )
+        name = getattr(inst, "display_name", "") or instance_id
         try:
             compute.update_instance(instance_id=instance_id, update_instance_details=details)
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": friendly_error(str(exc), effective_region or "")}
-        name = getattr(inst, "display_name", "") or instance_id
+            return {
+                "ok": False,
+                "error": f"{name} 扩容到 {target_ocpu:g}C/{target_mem:g}G 失败：{friendly_error(str(exc), effective_region or '')}",
+            }
         emit("success", f"实例扩容成功 {name}：{cur_ocpu:g}/{cur_mem:g} → {target_ocpu:g}/{target_mem:g}", provider=self.type)
         return {
             "ok": True, "instance_id": instance_id, "region": home,
@@ -1143,7 +1153,7 @@ class OracleProvider(BaseProvider):
         if not home:
             return AttemptResult(ok=True, in_stock=False, message="无法确定账号主区域，为防计费跳过扩容", kind="capacity")
         compute, _, _, _ = self._clients(credentials, home)
-        compartment = credentials.get("compartment_ocid") or credentials["tenancy_ocid"]
+        compartment = self._compartment(credentials, task)
         try:
             insts = compute.list_instances(compartment_id=compartment).data
         except Exception as exc:  # noqa: BLE001
@@ -1195,11 +1205,14 @@ class OracleProvider(BaseProvider):
                 )
             candidates.sort(key=lambda x: x[0])
             inst = candidates[0][1]
-        res = self.resize_instance(credentials, inst.id, home, target_ocpu, target_mem, allow_high=allow_high)
+        res = self.resize_instance(
+            credentials, inst.id, home, target_ocpu, target_mem,
+            allow_high=allow_high, compartment=compartment,
+        )
         if not res["ok"]:
             return AttemptResult(
                 ok=True, in_stock=False, message=res["error"],
-                detail={"mode": "expand", "instance_id": inst.id},
+                detail={"mode": "expand", "instance_id": inst.id, "target_ocpu": target_ocpu, "target_mem": target_mem},
                 kind="capacity",
             )
         return AttemptResult(

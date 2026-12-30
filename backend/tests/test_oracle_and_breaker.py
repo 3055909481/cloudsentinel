@@ -527,7 +527,7 @@ def test_attempt_expand_mode_resizes_existing_instance(temp_db, monkeypatch):
     monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
     called = {}
 
-    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False):
+    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False, compartment=None):
         called.update(instance_id=instance_id, ocpu=ocpu, mem=mem, region=region)
         return {"ok": True, "instance_id": instance_id, "ocpu": ocpu, "memory_gb": mem,
                 "reboot_maybe": True, "message": "arm-1 已扩容至 2C/12G"}
@@ -561,7 +561,7 @@ def test_attempt_expand_uses_selected_instance(temp_db, monkeypatch):
     monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
     called = {}
 
-    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False):
+    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False, compartment=None):
         called["id"] = instance_id
         return {"ok": True, "instance_id": instance_id, "ocpu": ocpu, "memory_gb": mem,
                 "reboot_maybe": True, "message": "ok"}
