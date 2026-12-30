@@ -129,6 +129,7 @@ class OracleProvider(BaseProvider):
             {"key": "target_instance_id", "label": "指定扩容实例（下拉选择）", "type": "select", "default": "",
              "options": [{"value": "", "label": "自动选择（规格最小）"}]},
             {"key": "target_ocpu", "label": "扩容目标 OCPU（扩容模式，留空用免费上限）", "type": "number", "default": 2},
+            {"key": "avoid_downtime", "label": "扩容时尽量避免重启（需重启则不改动实例）", "type": "switch", "default": True},
             {"key": "candidates", "label": "候选规格（逗号分隔，按优先级，一次探测全部）", "type": "text",
              "placeholder": "A1:4:24,A1:2:12,A1:1:6,VM.Standard.E2.1.Micro（留空则只用下方单规格）"},
             {"key": "shape", "label": "单规格（候选为空时生效）", "type": "select", "options": [s.__dict__ for s in self.spec_options()]},
@@ -1205,9 +1206,13 @@ class OracleProvider(BaseProvider):
                 )
             candidates.sort(key=lambda x: x[0])
             inst = candidates[0][1]
+        # 默认尽量避免重启：需要重启才能扩时直接失败、不改动实例
+        avoid_downtime = cfg.get("avoid_downtime")
+        if avoid_downtime is None:
+            avoid_downtime = True
         res = self.resize_instance(
             credentials, inst.id, home, target_ocpu, target_mem,
-            allow_high=allow_high, compartment=compartment,
+            allow_high=allow_high, avoid_downtime=bool(avoid_downtime), compartment=compartment,
         )
         if not res["ok"]:
             return AttemptResult(

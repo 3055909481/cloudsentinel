@@ -228,7 +228,7 @@ const currentFields = computed(() => (currentProvider.value?.config_fields || []
     ],
   }
 }))
-const EXPAND_KEYS = ['target_instance_id', 'target_ocpu']
+const EXPAND_KEYS = ['target_instance_id', 'target_ocpu', 'avoid_downtime']
 const visibleFields = computed(() => currentFields.value.filter(f => {
   if (f.key === 'mode') return true
   const isExpandField = EXPAND_KEYS.includes(f.key)
@@ -282,9 +282,11 @@ function onProviderChange() {
 function openCreate() { editing.value = false; editId.value = null; resetForm(); showModal.value = true }
 function openEdit(t) {
   editing.value = true; editId.value = t.id
+  const cfg = JSON.parse(JSON.stringify(t.config || {}))
+  if (cfg.avoid_downtime === undefined) cfg.avoid_downtime = true
   form.value = {
     name: t.name, provider: t.provider, account_id: t.account_id,
-    interval_sec: t.interval_sec, config: JSON.parse(JSON.stringify(t.config || {})),
+    interval_sec: t.interval_sec, config: cfg,
   }
   showModal.value = true
 }

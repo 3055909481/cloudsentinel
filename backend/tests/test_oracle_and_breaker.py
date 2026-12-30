@@ -589,3 +589,33 @@ def test_expandable_instances_api(client, auth_headers, monkeypatch):
     r = client.get("/api/instances/expandable", headers=auth_headers)
     assert r.status_code == 200
     assert [x["id"] for x in r.json()] == ["i1"]
+
+
+def test_attempt_expand_avoid_downtime_default_true(temp_db, monkeypatch):
+    """任务扩容默认尽量避免重启；显式关闭才传 False。"""
+    op = OracleProvider()
+    inst = SimpleNamespace(
+        id="i1", shape="VM.Standard.A1.Flex", lifecycle_state="RUNNING", display_name="arm-1",
+        shape_config=SimpleNamespace(ocpus=1, memory_in_gbs=6),
+    )
+
+    class FakeCompute:
+        def list_instances(self, compartment_id):
+            return SimpleNamespace(data=[inst])
+
+    monkeypatch.setattr(op, "_clients", lambda creds, region=None: (FakeCompute(), None, None, None))
+    seen = []
+
+    def fake_resize(creds, instance_id, region, ocpu, mem, allow_high=None, avoid_downtime=False, compartment=None):
+        seen.append(avoid_downtime)
+        return {"ok": True, "instance_id": instance_id, "ocpu": ocpu, "memory_gb": mem,
+                "reboot_maybe": not avoid_downtime, "message": "ok"}
+
+    monkeypatch.setattr(op, "resize_instance", fake_resize)
+    creds = {"tenancy_ocid": "t1", "user_ocid": "u1", "fingerprint": "fp",
+             "private_key": "pk", "region": "us-ashburn-1", "home_region": "us-ashburn-1"}
+    for cfg, expect in (({"mode": "expand", "target_ocpu": 2}, True),
+                        ({"mode": "expand", "target_ocpu": 2, "avoid_downtime": False}, False)):
+        task = SimpleNamespace(id=1, name="expand-arm", attempts=0, config=cfg)
+        op.attempt(task, SimpleNamespace(id=1), creds)
+        assert seen[-1] is expect
